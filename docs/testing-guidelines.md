@@ -4,7 +4,7 @@
 
 - **Unit tests**: Ginkgo v2 + Gomega assertions with controller-runtime's `envtest` (provides a real API server and etcd, no mocking)
 - **E2E tests**: [kuttl](https://kuttl.dev/) — declarative YAML-based test suites in `tests/e2e/`
-- **Test binary**: `make test` runs unit tests; `make kuttl` runs e2e (requires `make run-local` in a separate terminal)
+- **Test commands**: `make test` runs unit tests; `make kuttl` runs e2e against its own test control plane.
 
 ## Unit Test Patterns
 
@@ -61,8 +61,7 @@ tests/e2e/pushcache/
 
 - Assert files must include ALL annotations and labels set by the operator on generated resources (e.g., pod template annotations for pushcache jobs)
 - When adding new annotations to operator-generated resources, update ALL assert files that reference those resources
-- kuttl runs against a live cluster — `make run-local` must be running in a separate terminal
-- Test namespaces are `boot` and `env-boot`; these must exist before running tests
+- KUTTL starts an API server and etcd, installs the CRDs, and starts the operator. There are no worker nodes; these tests assert resources, not running pods.
 
 ## Running Tests
 
@@ -70,9 +69,8 @@ tests/e2e/pushcache/
 # Unit tests (starts envtest API server internally)
 make test
 
-# E2E tests (requires operator running separately)
-make run-local          # terminal 1
-make kuttl              # terminal 2
+# E2E tests (requires kubectl and kubectl-kuttl on PATH)
+make kuttl
 
 # Single e2e test
 kubectl kuttl test --config kuttl-config.yml ./tests/e2e --test pushcache
@@ -94,6 +92,6 @@ The local MinIO test checks HTTP content, cache headers, config-only updates, en
 
 ## CI Checks
 
-- **GitHub Actions**: `lint.yml` runs `golangci-lint`, unit tests run via `Run Unit Tests`.
+- **GitHub Actions**: `lint.yml` runs `golangci-lint`; `package.yml` runs `make test` and `make kuttl`. MinIO integration tests remain manual.
 - **Konflux**: builds container image and runs enterprise contract checks
 - Grype vulnerability scans may fail due to infrastructure issues — these are not code-related
