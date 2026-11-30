@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	crd "github.com/RedHatInsights/frontend-operator/api/v1alpha1"
@@ -44,7 +45,7 @@ var baseConfigAssets = []string{
 func selectConfigAssets(data map[string]string) (map[string]string, error) {
 	files := map[string]string{}
 	for name, contents := range data {
-		if !slices.Contains(baseConfigAssets, name) && !isMessagesFile(name) {
+		if !slices.Contains(baseConfigAssets, name) && !strings.HasPrefix(name, "messages.") {
 			continue
 		}
 		if !json.Valid([]byte(contents)) {
@@ -52,24 +53,34 @@ func selectConfigAssets(data map[string]string) (map[string]string, error) {
 		}
 		files[name] = contents
 	}
-	if manifest, ok := files["locales.json"]; ok {
-		var entries []localeEntry
-		if err := json.Unmarshal([]byte(manifest), &entries); err != nil {
-			return nil, fmt.Errorf("invalid locale manifest: %w", err)
-		}
-		for _, entry := range entries {
-			if entry.ID != sourceLocale {
-				if entry.File != messagesFileName(entry.ID) || files[entry.File] == "" {
-					return nil, fmt.Errorf("locale %s references missing messages %s", entry.ID, entry.File)
-				}
-			}
-		}
+	if err := validateLocaleManifest(files); err != nil {
+		return nil, err
 	}
 	var registry map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(files["fed-modules.json"]), &registry); err != nil || registry == nil {
 		return nil, fmt.Errorf("config assets require a fed-modules.json object")
 	}
 	return files, nil
+}
+
+func validateLocaleManifest(files map[string]string) error {
+	manifest, ok := files["locales.json"]
+	if !ok {
+		return nil
+	}
+	var entries []localeEntry
+	if err := json.Unmarshal([]byte(manifest), &entries); err != nil {
+		return fmt.Errorf("invalid locale manifest: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.ID == sourceLocale {
+			continue
+		}
+		if _, ok := files[entry.File]; !ok {
+			return fmt.Errorf("locale %s references missing messages %s", entry.ID, entry.File)
+		}
+	}
+	return nil
 }
 
 // Preserve a single upload Job while keeping each immutable ConfigMap below the

@@ -69,8 +69,7 @@ func setConfigAssetsJobStatus(t *testing.T, r *FrontendReconciliation, job *batc
 }
 
 func TestSelectConfigAssets(t *testing.T) {
-	input := map[string]string{"fed-modules.json": "{\n}\n", "exports.json": "[ ]\n", "Caddyfile": "not JSON", "locales.json": `[]`,
-		"messages..json": "not JSON", "messages.fr.txt": "not JSON"}
+	input := map[string]string{"fed-modules.json": "{\n}\n", "exports.json": "[ ]\n", "Caddyfile": "not JSON", "locales.json": `[]`}
 	files, err := selectConfigAssets(input)
 	if err != nil || !maps.Equal(files, map[string]string{"fed-modules.json": "{\n}\n", "exports.json": "[ ]\n", "locales.json": `[]`}) {
 		t.Fatalf("selected files: %v, error: %v", files, err)

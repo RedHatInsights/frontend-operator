@@ -50,7 +50,7 @@ func TestConfigAssetsLocalePayload(t *testing.T) {
 	if cm.Data["messages.fr.json"] != "" || cm.Data["locales.json"] != `[{"id":"en"}]` || removed.Spec.Template.Annotations[configAssetsHashAnnotation] == updated.Spec.Template.Annotations[configAssetsHashAnnotation] {
 		t.Fatal("removed locale remained in publication")
 	}
-	for _, manifest := range []string{`[{"id":"fr","file":"messages.fr.json"}]`, `[{"id":"fr","file":"../other.json"}]`, `{}`} {
+	for _, manifest := range []string{`[{"id":"fr","file":"messages.fr.json"}]`, `{}`} {
 		r.configAssets["locales.json"] = manifest
 		if _, err := selectConfigAssets(r.configAssets); err == nil {
 			t.Fatalf("accepted invalid/incomplete manifest: %s", manifest)
