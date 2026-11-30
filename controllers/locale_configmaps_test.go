@@ -66,7 +66,7 @@ func reconcileLocales(t *testing.T, c client.Client, env *crd.FrontendEnvironmen
 		FrontendEnvironment: env,
 		Frontend:            frontend,
 	}
-	hashed, err := r.setupConfigMaps()
+	hashed, _, err := r.setupConfigMaps()
 	if err != nil {
 		t.Fatal(err)
 	}
