@@ -418,9 +418,9 @@ func TestConfigAssetsLargeSnapshots(t *testing.T) {
 
 func TestConfigAssetsCleanupWithoutBaseSnapshot(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		keep int
-	}{{"disable", 0}, {"shrink", 1}} {
+		name     string
+		keepBase bool
+	}{{"disable", false}, {"shrink", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := configAssetsReconciliation(t)
 			r.configAssets["search-index.json"] = largeConfigAsset
@@ -438,7 +438,11 @@ func TestConfigAssetsCleanupWithoutBaseSnapshot(t *testing.T) {
 			if err := r.Client.Delete(r.Ctx, base); err != nil {
 				t.Fatal(err)
 			}
-			if err := r.deleteConfigAssetsSnapshotsFrom(r.Client, client.ObjectKeyFromObject(job), tc.keep); err != nil {
+			var keepNames []string
+			if tc.keepBase {
+				keepNames = []string{job.Name}
+			}
+			if err := r.pruneConfigAssetsSnapshots(r.Client, client.ObjectKeyFromObject(job), keepNames); err != nil {
 				t.Fatal(err)
 			}
 			list := &v1.ConfigMapList{}

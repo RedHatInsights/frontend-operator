@@ -93,22 +93,24 @@ func splitConfigAssets(files map[string]string) ([]map[string]string, error) {
 	return parts, nil
 }
 
-func configAssetsSnapshotName(base string, part int) string {
-	if part == 0 {
-		return base
+func configAssetsSnapshotNames(base string, parts int) []string {
+	names := make([]string, parts)
+	for i := range names {
+		if i == 0 {
+			names[i] = base
+		} else {
+			names[i] = base + "-part-" + strconv.Itoa(i)
+		}
 	}
-	return base + "-part-" + strconv.Itoa(part)
+	return names
 }
 
-// deleteConfigAssetsSnapshotsFrom deletes this upload's snapshot parts numbered
-// keep and above; keep 0 deletes them all. Called only after the old upload Job
-// and its pods have gone away. Scope the query to this upload, not every
-// publisher resource in the namespace. Labels remain discoverable even if
-// replacement of an immutable part was interrupted.
-func (r *FrontendReconciliation) deleteConfigAssetsSnapshotsFrom(reader client.Reader, nn types.NamespacedName, keep int) error {
+// listConfigAssetsSnapshots finds this upload's snapshots by label, so parts
+// left over from a larger split or an interrupted replace are still found.
+func (r *FrontendReconciliation) listConfigAssetsSnapshots(reader client.Reader, nn types.NamespacedName) ([]v1.ConfigMap, error) {
 	list := &v1.ConfigMapList{}
 	if err := reader.List(r.Ctx, list, client.InNamespace(nn.Namespace), client.MatchingLabels{configAssetsUploadLabel: nn.Name}); err != nil {
-		return err
+		return nil, err
 	}
 	// Pre-localization snapshots have no upload label; include that exact name.
 	base := &v1.ConfigMap{}
@@ -117,14 +119,19 @@ func (r *FrontendReconciliation) deleteConfigAssetsSnapshotsFrom(reader client.R
 			list.Items = append(list.Items, *base)
 		}
 	} else if !k8serr.IsNotFound(err) {
+		return nil, err
+	}
+	return list.Items, nil
+}
+
+// pruneConfigAssetsSnapshots deletes unwanted snapshots after the old Job and its pods are gone.
+func (r *FrontendReconciliation) pruneConfigAssetsSnapshots(reader client.Reader, nn types.NamespacedName, keepNames []string) error {
+	snapshots, err := r.listConfigAssetsSnapshots(reader, nn)
+	if err != nil {
 		return err
 	}
-	wanted := map[string]bool{}
-	for i := range keep {
-		wanted[configAssetsSnapshotName(nn.Name, i)] = true
-	}
-	for _, cm := range list.Items {
-		if !wanted[cm.Name] && r.ownsConfigAsset(&cm) {
+	for _, cm := range snapshots {
+		if !slices.Contains(keepNames, cm.Name) && r.ownsConfigAsset(&cm) {
 			if err := r.Client.Delete(r.Ctx, &cm, &client.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &cm.UID}}); client.IgnoreNotFound(err) != nil {
 				return err
 			}
@@ -217,7 +224,8 @@ func (r *FrontendReconciliation) reconcileConfigAssetsJob() (ctrl.Result, error)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	desired := r.buildConfigAssetsJob(nn, len(snapshots), contentHash, publicationHash, store)
+	snapshotNames := configAssetsSnapshotNames(nn.Name, len(snapshots))
+	desired := r.buildConfigAssetsJob(nn, snapshotNames, contentHash, publicationHash, store)
 	if exists {
 		if configAssetsJobIsStale(job, desired) {
 			return wait, r.deleteConfigAssetsJob(job)
@@ -242,11 +250,11 @@ func (r *FrontendReconciliation) reconcileConfigAssetsJob() (ctrl.Result, error)
 		return wait, nil
 	}
 	// Read through the API: the cache can lag behind recent snapshot writes.
-	if err := r.deleteConfigAssetsSnapshotsFrom(r.configAssetsReader(), nn, len(snapshots)); err != nil {
+	if err := r.pruneConfigAssetsSnapshots(r.configAssetsReader(), nn, snapshotNames); err != nil {
 		return wait, err
 	}
 	for i, snapshot := range snapshots {
-		key := types.NamespacedName{Name: configAssetsSnapshotName(nn.Name, i), Namespace: nn.Namespace}
+		key := types.NamespacedName{Name: snapshotNames[i], Namespace: nn.Namespace}
 		ready, err := r.ensureConfigAssetsSnapshot(key, snapshot)
 		if err != nil || !ready {
 			return wait, err
@@ -289,7 +297,7 @@ func (r *FrontendReconciliation) cleanupConfigAssets() (ctrl.Result, error) {
 		return wait, r.deleteConfigAssetsJob(job)
 	}
 	// This runs on every reconcile of a disabled environment; the cache is enough.
-	return ctrl.Result{}, r.deleteConfigAssetsSnapshotsFrom(r.Client, nn, 0)
+	return ctrl.Result{}, r.pruneConfigAssetsSnapshots(r.Client, nn, nil)
 }
 
 func (r *FrontendReconciliation) deleteConfigAssetsJob(job *batchv1.Job) error {
@@ -359,12 +367,12 @@ func (r *FrontendReconciler) cleanupConfigAssetsForDeletedFrontend(ctx context.C
 	return reconciliation.cleanupConfigAssets()
 }
 
-func (r *FrontendReconciliation) buildConfigAssetsJob(nn types.NamespacedName, snapshotParts int, contentHash, publicationHash string, store *ObjectStoreBucket) *batchv1.Job {
+func (r *FrontendReconciliation) buildConfigAssetsJob(nn types.NamespacedName, snapshotNames []string, contentHash, publicationHash string, store *ObjectStoreBucket) *batchv1.Job {
 	image := r.FrontendEnvironment.Spec.ValpopImage
-	snapshots := make([]v1.VolumeProjection, 0, snapshotParts)
-	for i := range snapshotParts {
+	snapshots := make([]v1.VolumeProjection, 0, len(snapshotNames))
+	for _, name := range snapshotNames {
 		snapshots = append(snapshots, v1.VolumeProjection{ConfigMap: &v1.ConfigMapProjection{
-			LocalObjectReference: v1.LocalObjectReference{Name: configAssetsSnapshotName(nn.Name, i)},
+			LocalObjectReference: v1.LocalObjectReference{Name: name},
 		}})
 	}
 	minRecords := 3
