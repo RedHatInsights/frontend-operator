@@ -64,7 +64,6 @@ Keep this URL contract and object layout when moving between S3-compatible backe
 * Use the bucket's regional endpoint (`s3.<region>.amazonaws.com`) on port 443. Valpop then connects with TLS (`--secure=true`) and the proxy with `https`.
 * Valpop creates its S3 (minio-go) client without a region, so the client looks the bucket region up itself. Grant its principal `s3:GetBucketLocation` in addition to the existing list, read, write and cleanup permissions.
 * The proxy signs for the configured region and sends path-style requests to the explicit endpoint.
-* A standalone proxy can also take an explicitly empty `MINIO_UPSTREAM_URL` to use AWS SDK regional endpoint resolution. FEO always sets an explicit endpoint.
 
 Do not use local test credentials in AWS. These settings were checked against the valpop and proxy sources and the MinIO integration test, not against live AWS. Bucket provisioning, data copy, permissions and the production cutover are separate operational work. Public URLs need not change when only their storage origin changes.
 
