@@ -20,3 +20,5 @@ jobs:
           make
       - name: Run Tests
         run: make test
+      - name: Run KUTTL end-to-end tests
+        run: ./kuttl_test.sh
