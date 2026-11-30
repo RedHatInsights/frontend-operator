@@ -410,8 +410,10 @@ func TestConfigAssetsLargeSnapshots(t *testing.T) {
 	if len(list.Items) != 0 {
 		t.Fatal("disabled publisher retained snapshots")
 	}
-	if _, err := splitConfigAssets(map[string]string{"search-index.json": strings.Repeat("x", configMapMaxBytes)}); err == nil {
-		t.Fatal("accepted oversized single file")
+	// An oversized file sorted first gets its own part, with no empty part before it.
+	parts := splitConfigAssets(map[string]string{"search-index.json": strings.Repeat("x", configMapMaxBytes), "z.json": "{}"})
+	if len(parts) != 2 || len(parts[0]) != 1 || parts[1]["z.json"] != "{}" {
+		t.Fatalf("oversized file not isolated in its own part: %v parts", len(parts))
 	}
 }
 

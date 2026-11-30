@@ -85,23 +85,21 @@ func validateLocaleManifest(files map[string]string) error {
 
 // Preserve a single upload Job while keeping each immutable ConfigMap below the
 // API limit. Several valid per-locale ConfigMaps can exceed that limit together.
-func splitConfigAssets(files map[string]string) ([]map[string]string, error) {
+// A file over the limit gets its own part, which the API server then rejects.
+func splitConfigAssets(files map[string]string) []map[string]string {
 	parts := []map[string]string{{}}
 	size := 0
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		contents := files[name]
 		n := len(name) + len(contents)
-		if n > configMapMaxBytes {
-			return nil, fmt.Errorf("config asset %s exceeds the ConfigMap size limit", name)
-		}
-		if size+n > configMapMaxBytes {
+		if size > 0 && size+n > configMapMaxBytes {
 			parts = append(parts, map[string]string{})
 			size = 0
 		}
 		parts[len(parts)-1][name] = contents
 		size += n
 	}
-	return parts, nil
+	return parts
 }
 
 func configAssetsSnapshotNames(base string, parts int) []string {
@@ -231,10 +229,7 @@ func (r *FrontendReconciliation) reconcileConfigAssetsJob() (ctrl.Result, error)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	snapshots, err := splitConfigAssets(files)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
+	snapshots := splitConfigAssets(files)
 	snapshotNames := configAssetsSnapshotNames(nn.Name, len(snapshots))
 	desired := r.buildConfigAssetsJob(nn, snapshotNames, contentHash, publicationHash, store)
 	if exists {
