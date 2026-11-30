@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	crd "github.com/RedHatInsights/frontend-operator/api/v1alpha1"
@@ -28,29 +30,123 @@ const (
 	configAssetsPublicationAnnotation = "config-publication"
 	configAssetsImageAnnotation       = "valpop-image"
 	configAssetsComponent             = "frontend-config"
+	configAssetsUploadLabel           = "frontend.cloud.redhat.com/config-upload"
+	// configMapMaxBytes is the API limit on a ConfigMap's data.
+	configMapMaxBytes = 1 << 20
 )
 
-// Keep this inventory explicit: the base ConfigMap also contains a Caddyfile and
-// a locale manifest whose messages are separate ConfigMaps. Those, widgets and
-// layouts are not part of this base-config publisher.
+// Keep the base inventory explicit; locale messages are generated separately.
+// Caddyfile, widgets and layouts are not part of this publisher.
+var baseConfigAssets = []string{
+	"fed-modules.json", "bundles.json", "search-index.json", "api-specs.json",
+	"service-tiles.json", "sso-config.json", "exports.json", "locales.json",
+}
+
 func selectConfigAssets(data map[string]string) (map[string]string, error) {
 	files := map[string]string{}
-	for _, name := range []string{
-		"fed-modules.json", "bundles.json", "search-index.json", "api-specs.json",
-		"service-tiles.json", "sso-config.json", "exports.json",
-	} {
-		if contents, ok := data[name]; ok {
-			if !json.Valid([]byte(contents)) {
-				return nil, fmt.Errorf("config asset %s contains invalid JSON", name)
-			}
-			files[name] = contents
+	for name, contents := range data {
+		if !slices.Contains(baseConfigAssets, name) && !strings.HasPrefix(name, "messages.") {
+			continue
 		}
+		if !json.Valid([]byte(contents)) {
+			return nil, fmt.Errorf("config asset %s contains invalid JSON", name)
+		}
+		files[name] = contents
+	}
+	if err := validateLocaleManifest(files); err != nil {
+		return nil, err
 	}
 	var registry map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(files["fed-modules.json"]), &registry); err != nil || registry == nil {
 		return nil, fmt.Errorf("config assets require a fed-modules.json object")
 	}
 	return files, nil
+}
+
+func validateLocaleManifest(files map[string]string) error {
+	manifest, ok := files["locales.json"]
+	if !ok {
+		return nil
+	}
+	var entries []localeEntry
+	if err := json.Unmarshal([]byte(manifest), &entries); err != nil {
+		return fmt.Errorf("invalid locale manifest: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.ID == sourceLocale {
+			continue
+		}
+		if _, ok := files[entry.File]; !ok {
+			return fmt.Errorf("locale %s references missing messages %s", entry.ID, entry.File)
+		}
+	}
+	return nil
+}
+
+// Preserve a single upload Job while keeping each immutable ConfigMap below the
+// API limit. Several valid per-locale ConfigMaps can exceed that limit together.
+// A file over the limit gets its own part, which the API server then rejects.
+func splitConfigAssets(files map[string]string) []map[string]string {
+	parts := []map[string]string{{}}
+	size := 0
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		contents := files[name]
+		n := len(name) + len(contents)
+		if size > 0 && size+n > configMapMaxBytes {
+			parts = append(parts, map[string]string{})
+			size = 0
+		}
+		parts[len(parts)-1][name] = contents
+		size += n
+	}
+	return parts
+}
+
+func configAssetsSnapshotNames(base string, parts int) []string {
+	names := make([]string, parts)
+	for i := range names {
+		if i == 0 {
+			names[i] = base
+		} else {
+			names[i] = base + "-part-" + strconv.Itoa(i)
+		}
+	}
+	return names
+}
+
+// listConfigAssetsSnapshots finds this upload's snapshots by label, so parts
+// left over from a larger split or an interrupted replace are still found.
+func (r *FrontendReconciliation) listConfigAssetsSnapshots(reader client.Reader, nn types.NamespacedName) ([]v1.ConfigMap, error) {
+	list := &v1.ConfigMapList{}
+	if err := reader.List(r.Ctx, list, client.InNamespace(nn.Namespace), client.MatchingLabels{configAssetsUploadLabel: nn.Name}); err != nil {
+		return nil, err
+	}
+	// Pre-localization snapshots have no upload label; include that exact name.
+	base := &v1.ConfigMap{}
+	if err := reader.Get(r.Ctx, nn, base); err == nil {
+		if base.Labels[configAssetsUploadLabel] != nn.Name {
+			list.Items = append(list.Items, *base)
+		}
+	} else if !k8serr.IsNotFound(err) {
+		return nil, err
+	}
+	return list.Items, nil
+}
+
+// pruneConfigAssetsSnapshots deletes unwanted snapshots after the old Job and its pods are gone.
+func (r *FrontendReconciliation) pruneConfigAssetsSnapshots(reader client.Reader, nn types.NamespacedName, keepNames []string) error {
+	snapshots, err := r.listConfigAssetsSnapshots(reader, nn)
+	if err != nil {
+		return err
+	}
+	for _, cm := range snapshots {
+		if !slices.Contains(keepNames, cm.Name) && r.ownsConfigAsset(&cm) {
+			if err := r.Client.Delete(r.Ctx, &cm, &client.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &cm.UID}}); client.IgnoreNotFound(err) != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (r *FrontendReconciliation) generateConfigAssetsJobName() string {
@@ -133,7 +229,9 @@ func (r *FrontendReconciliation) reconcileConfigAssetsJob() (ctrl.Result, error)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	desired := r.buildConfigAssetsJob(nn, contentHash, publicationHash, store)
+	snapshots := splitConfigAssets(files)
+	snapshotNames := configAssetsSnapshotNames(nn.Name, len(snapshots))
+	desired := r.buildConfigAssetsJob(nn, snapshotNames, contentHash, publicationHash, store)
 	if exists {
 		if configAssetsJobIsStale(job, desired) {
 			return wait, r.deleteConfigAssetsJob(job)
@@ -157,9 +255,16 @@ func (r *FrontendReconciliation) reconcileConfigAssetsJob() (ctrl.Result, error)
 		// These Jobs belong to the environment, not the Owns(Job) Frontend watch.
 		return wait, nil
 	}
-	ready, err := r.ensureConfigAssetsSnapshot(nn, files)
-	if err != nil || !ready {
+	// Read through the API: the cache can lag behind recent snapshot writes.
+	if err := r.pruneConfigAssetsSnapshots(r.configAssetsReader(), nn, snapshotNames); err != nil {
 		return wait, err
+	}
+	for i, snapshot := range snapshots {
+		key := types.NamespacedName{Name: snapshotNames[i], Namespace: nn.Namespace}
+		ready, err := r.ensureConfigAssetsSnapshot(key, snapshot)
+		if err != nil || !ready {
+			return wait, err
+		}
 	}
 	if err := r.Client.Create(r.Ctx, desired); err != nil {
 		if k8serr.IsAlreadyExists(err) {
@@ -197,7 +302,8 @@ func (r *FrontendReconciliation) cleanupConfigAssets() (ctrl.Result, error) {
 		}
 		return wait, r.deleteConfigAssetsJob(job)
 	}
-	return ctrl.Result{}, r.deleteConfigAssetsSnapshot(nn)
+	// This runs on every reconcile of a disabled environment; the cache is enough.
+	return ctrl.Result{}, r.pruneConfigAssetsSnapshots(r.Client, nn, nil)
 }
 
 func (r *FrontendReconciliation) deleteConfigAssetsJob(job *batchv1.Job) error {
@@ -206,17 +312,6 @@ func (r *FrontendReconciliation) deleteConfigAssetsJob(job *batchv1.Job) error {
 		PropagationPolicy: &propagation, Preconditions: &metav1.Preconditions{UID: &job.UID},
 	})
 	return client.IgnoreNotFound(err)
-}
-
-func (r *FrontendReconciliation) deleteConfigAssetsSnapshot(nn types.NamespacedName) error {
-	cm := &v1.ConfigMap{}
-	if err := r.Client.Get(r.Ctx, nn, cm); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if !r.ownsConfigAsset(cm) {
-		return nil
-	}
-	return client.IgnoreNotFound(r.Client.Delete(r.Ctx, cm, &client.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &cm.UID}}))
 }
 
 func (r *FrontendReconciliation) ensureConfigAssetsSnapshot(nn types.NamespacedName, files map[string]string) (bool, error) {
@@ -246,7 +341,8 @@ func (r *FrontendReconciliation) ensureConfigAssetsSnapshot(nn types.NamespacedN
 }
 
 func (r *FrontendReconciliation) configAssetsLabels() map[string]string {
-	return map[string]string{"frontendenv": r.Frontend.Spec.EnvName, "component": configAssetsComponent}
+	return map[string]string{"frontendenv": r.Frontend.Spec.EnvName, "component": configAssetsComponent,
+		configAssetsUploadLabel: r.generateConfigAssetsJobName()}
 }
 
 // Finalization only needs to clean up the deleting Frontend's shared upload.
@@ -277,8 +373,14 @@ func (r *FrontendReconciler) cleanupConfigAssetsForDeletedFrontend(ctx context.C
 	return reconciliation.cleanupConfigAssets()
 }
 
-func (r *FrontendReconciliation) buildConfigAssetsJob(nn types.NamespacedName, contentHash, publicationHash string, store *ObjectStoreBucket) *batchv1.Job {
+func (r *FrontendReconciliation) buildConfigAssetsJob(nn types.NamespacedName, snapshotNames []string, contentHash, publicationHash string, store *ObjectStoreBucket) *batchv1.Job {
 	image := r.FrontendEnvironment.Spec.ValpopImage
+	snapshots := make([]v1.VolumeProjection, 0, len(snapshotNames))
+	for _, name := range snapshotNames {
+		snapshots = append(snapshots, v1.VolumeProjection{ConfigMap: &v1.ConfigMapProjection{
+			LocalObjectReference: v1.LocalObjectReference{Name: name},
+		}})
+	}
 	minRecords := 3
 	if r.FrontendEnvironment.Spec.MinAssetRecords != nil {
 		minRecords = *r.FrontendEnvironment.Spec.MinAssetRecords
@@ -302,7 +404,7 @@ func (r *FrontendReconciliation) buildConfigAssetsJob(nn types.NamespacedName, c
 				Spec: v1.PodSpec{
 					RestartPolicy: v1.RestartPolicyNever,
 					Volumes: []v1.Volume{
-						{Name: "config", VolumeSource: v1.VolumeSource{ConfigMap: &v1.ConfigMapVolumeSource{LocalObjectReference: v1.LocalObjectReference{Name: nn.Name}}}},
+						{Name: "config", VolumeSource: v1.VolumeSource{Projected: &v1.ProjectedVolumeSource{Sources: snapshots}}},
 						{Name: "assets", VolumeSource: v1.VolumeSource{EmptyDir: &v1.EmptyDirVolumeSource{}}},
 					},
 					InitContainers: []v1.Container{{
