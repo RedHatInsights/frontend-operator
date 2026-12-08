@@ -1,9 +1,9 @@
-FROM registry.access.redhat.com/ubi9/go-toolset:1.26.3-1782377916@sha256:17c888d75753f128f6cbdc5587932c3abd2632ca8e0931aa27b9a60c7a75ac62
+FROM registry.access.redhat.com/ubi9/go-toolset:1.26.10-1794208260@sha256:0e3894cea4fc077084245e8aa2befc8a7d91a4f60fbf850f0b5b555cbe62ee26
 
 USER 0
-RUN dnf install -y openssh-clients git podman make which go jq python3
+RUN dnf install -y openssh-clients git 'podman >= 6:5.8.2-7.el9_8' make which jq python3
 RUN mkdir /root/go -p
-RUN GOBIN=/root/go go install sigs.k8s.io/controller-tools/cmd/controller-gen@v0.14.0 \
+RUN GOBIN=/root/go go install sigs.k8s.io/controller-tools/cmd/controller-gen@v0.18.0 \
     && GOBIN=/root/go go install sigs.k8s.io/kustomize/kustomize/v4@v4.5.2 \
     && GOBIN=/root/go go install gotest.tools/gotestsum@v1.8.1 \
     && rm -rf /root/go/src \
