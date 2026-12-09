@@ -229,6 +229,9 @@ Upload frontend assets and generated JSON configuration to object storage with v
 
 See xref:config-assets-guide.adoc[Publishing generated configuration] for the published files and lifecycle.
 
+| *`pushCacheTargets`* __array__ |
+Optional additional S3 destinations. Each entry has a `secretRef` with `name` and `namespace`. The source Secret must contain `aws_access_key_id`, `aws_secret_access_key`, `aws_region`, `bucket`, and `endpoint`. The existing primary destination remains enabled. Target changes cause existing upload Jobs to be replaced.
+
 | *`reverseProxyImage`* __string__ |
 Container image for the reverse proxy. Setting this enables the reverse proxy feature for serving frontend assets from object storage.
 

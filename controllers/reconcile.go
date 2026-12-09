@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	crd "github.com/RedHatInsights/frontend-operator/api/v1alpha1"
@@ -55,7 +56,8 @@ type FrontendReconciliation struct {
 	// locales.json entries, set before the base ConfigMaps are populated
 	localesJSON []localeEntry
 	// Generated base and locale configuration; publication selects its own files.
-	configAssets map[string]string
+	configAssets     map[string]string
+	pushCacheTargets []pushCacheTarget
 }
 
 // setupConfigMapWithLabels creates a ConfigMap with the specified name and namespace,
@@ -144,6 +146,13 @@ func (r *FrontendReconciliation) run() error {
 			credentialChecksum, err := r.ensurePushCacheCredentials()
 			if err != nil {
 				return err
+			}
+			r.pushCacheTargets, err = r.resolvePushCacheTargets()
+			if err != nil {
+				return err
+			}
+			for _, target := range r.pushCacheTargets {
+				credentialChecksum += ":" + target.Checksum
 			}
 			if err := r.createOrUpdateJob(PushCacheJob, r.generatePushCacheJobName, r.populatePushCacheContainer, credentialChecksum); err != nil {
 				return err
@@ -730,6 +739,17 @@ func (r *FrontendReconciliation) populatePushCacheContainer(j *batchv1.Job) erro
 	}
 	// add the container to the spec containers
 	j.Spec.Template.Spec.Containers = []v1.Container{pushCacheContainer}
+	for i, target := range r.pushCacheTargets {
+		container := pushCacheContainer.DeepCopy()
+		container.Name = fmt.Sprintf("valpop-pushcache-%d", i+1)
+		container.Command = []string{"valpop"}
+		container.Args = []string{"populate", "-r", r.Frontend.Name, "-s", assetsPath, "-i", r.Frontend.Spec.Image,
+			"--valpop-image", valpopImage, "--timeout", "172800", "--min-asset-records", strconv.Itoa(minAssetRecords),
+			"--bucket", target.Bucket, "--hostname", target.Hostname, "--port", target.Port, "--secure=" + strconv.FormatBool(target.Secure),
+			"--username", "$(PUSHCACHE_AWS_ACCESS_KEY_ID)", "--password", "$(PUSHCACHE_AWS_SECRET_ACCESS_KEY)"}
+		container.Env = append(targetCredentialEnvVars(target.LocalSecret), v1.EnvVar{Name: "AWS_REGION", Value: target.Region})
+		j.Spec.Template.Spec.Containers = append(j.Spec.Template.Spec.Containers, *container)
+	}
 
 	// Add the restart policy
 	j.Spec.Template.Spec.RestartPolicy = v1.RestartPolicyNever
@@ -1284,6 +1304,14 @@ func (r *FrontendReconciliation) manageExistingJob(jobName string, credentialChe
 	// If it exists but is not from the current frontend image, valpop image, or is behind the cutoff timestamp, we delete it
 	credentialRotationRequired := credentialChecksum != "" &&
 		j.Spec.Template.Annotations[PushCacheCredentialsChecksumAnnotation] != credentialChecksum && !isJobFinished(j)
+	targetsChanged := credentialChecksum != "" && j.Annotations[pushCacheTargetsAnnotation] != pushCacheTargetsValue(r.pushCacheTargets)
+	if targetsChanged {
+		foregroundDeletion := metav1.DeletePropagationForeground
+		if err := r.Client.Delete(r.Ctx, j, &client.DeleteOptions{PropagationPolicy: &foregroundDeletion}); client.IgnoreNotFound(err) != nil {
+			return false, err
+		}
+		return false, fmt.Errorf("job %s has changed push cache targets and is being replaced", jobName)
+	}
 	if !isJobUsingSecretKeyRef(j) || !r.isJobFromCurrentFrontendImage(j) || !r.isJobFromCurrentValpopImage(j) || r.isJobBehindCutoffTimestamp(j, jobName, r.FrontendEnvironment.Spec.DeployCutoffTimestampPushCache) || credentialRotationRequired {
 		backgroundDeletion := metav1.DeletePropagationBackground
 		return false, r.Client.Delete(r.Ctx, j, &client.DeleteOptions{
@@ -1339,6 +1367,12 @@ func (r *FrontendReconciliation) createOrUpdateJob(ident resCache.ResourceIdentS
 	labeler(j)
 
 	j.SetOwnerReferences([]metav1.OwnerReference{r.Frontend.MakeOwnerReference()})
+	if credentialChecksum != "" && len(r.pushCacheTargets) != 0 {
+		if j.Annotations == nil {
+			j.Annotations = map[string]string{}
+		}
+		j.Annotations[pushCacheTargetsAnnotation] = pushCacheTargetsValue(r.pushCacheTargets)
+	}
 
 	j.Spec.Template.Spec.RestartPolicy = v1.RestartPolicyNever
 

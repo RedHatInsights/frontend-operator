@@ -491,7 +491,24 @@ func (r *FrontendReconciler) frontendsToEnqueueUponFrontendDeletion() handler.Ma
 func (r *FrontendReconciler) frontendsToEnqueueUponObjectStoreSecretUpdate() handler.MapFunc {
 	return func(ctx context.Context, obj client.Object) []reconcile.Request {
 		secret, ok := obj.(*v1.Secret)
-		if !ok || !isObjectStoreCredentialSecret(secret) {
+		if !ok {
+			return nil
+		}
+		primary := isObjectStoreCredentialSecret(secret)
+		affected := map[string]bool{}
+		environments := &crd.FrontendEnvironmentList{}
+		if err := r.Client.List(ctx, environments); err != nil {
+			r.Log.Error(err, "Failed to list FrontendEnvironments for object store Secret update")
+			return nil
+		}
+		for _, environment := range environments.Items {
+			for _, target := range environment.Spec.PushCacheTargets {
+				if target.SecretRef.Name == secret.Name && target.SecretRef.Namespace == secret.Namespace {
+					affected[environment.Name] = true
+				}
+			}
+		}
+		if !primary && len(affected) == 0 {
 			return nil
 		}
 
@@ -505,7 +522,8 @@ func (r *FrontendReconciler) frontendsToEnqueueUponObjectStoreSecretUpdate() han
 		requests := make([]reconcile.Request, 0, len(frontends.Items))
 		for i := range frontends.Items {
 			frontend := &frontends.Items[i]
-			if clowderSecret && frontend.Namespace != secret.Namespace && frontend.Spec.EnvName != secret.Namespace {
+			primaryApplies := primary && (!clowderSecret || frontend.Namespace == secret.Namespace || frontend.Spec.EnvName == secret.Namespace)
+			if !primaryApplies && !affected[frontend.Spec.EnvName] {
 				continue
 			}
 			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{

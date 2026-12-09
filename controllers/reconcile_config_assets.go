@@ -217,15 +217,23 @@ func (r *FrontendReconciliation) reconcileConfigAssetsJob() (ctrl.Result, error)
 	if err := ensurePushCacheCredentialsSecret(r.Ctx, r.Client, nn.Namespace, *store.AccessKey, *store.SecretKey); err != nil {
 		return ctrl.Result{}, err
 	}
+	r.pushCacheTargets, err = r.resolvePushCacheTargets()
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	contentHash, err := createConfigmapHash([]map[string]string{files})
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	// Include destination/cache policy, never unrelated ConfigMaps or credentials.
-	publicationHash, err := createConfigmapHash([]map[string]string{files, {
+	publicationSettings := map[string]string{
 		"bucket": *store.Name, "hostname": *store.Endpoint, "port": *store.Port,
 		"tls": strconv.FormatBool(*store.TLS), "cache-max-age": configAssetsCacheMaxAge,
-	}})
+	}
+	if targets := pushCacheTargetsValue(r.pushCacheTargets); targets != "" {
+		publicationSettings[pushCacheTargetsAnnotation] = targets
+	}
+	publicationHash, err := createConfigmapHash([]map[string]string{files, publicationSettings})
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -391,7 +399,7 @@ func (r *FrontendReconciliation) buildConfigAssetsJob(nn types.NamespacedName, s
 		Limits:   v1.ResourceList{v1.ResourceCPU: resource.MustParse("200m"), v1.ResourceMemory: resource.MustParse("256Mi")},
 	}
 	deadline := int64(300)
-	return &batchv1.Job{
+	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace, Labels: labels,
 			OwnerReferences: []metav1.OwnerReference{r.FrontendEnvironment.MakeOwnerReference()}},
 		Spec: batchv1.JobSpec{
@@ -427,4 +435,17 @@ func (r *FrontendReconciliation) buildConfigAssetsJob(nn types.NamespacedName, s
 			},
 		},
 	}
+	for i, target := range r.pushCacheTargets {
+		container := job.Spec.Template.Spec.Containers[0].DeepCopy()
+		container.Name = fmt.Sprintf("valpop-config-%d", i+1)
+		container.Args = []string{"populate", "-r", "config", "-s", "/assets", "-i", "config:" + publicationHash,
+			"--valpop-image", image, "--cache-max-age", configAssetsCacheMaxAge, "--timeout", "172800",
+			"--min-asset-records", strconv.Itoa(minRecords), "--bucket", target.Bucket,
+			"--hostname", target.Hostname, "--port", target.Port, "--secure=" + strconv.FormatBool(target.Secure),
+			"--username", "$(PUSHCACHE_AWS_ACCESS_KEY_ID)", "--password", "$(PUSHCACHE_AWS_SECRET_ACCESS_KEY)"}
+		container.Env = append(targetCredentialEnvVars(target.LocalSecret), v1.EnvVar{Name: "AWS_REGION", Value: target.Region})
+		job.Spec.Template.Spec.Containers = append(job.Spec.Template.Spec.Containers, *container)
+		job.Spec.Template.Annotations[PushCacheCredentialsChecksumAnnotation] += ":" + target.Checksum
+	}
+	return job
 }
