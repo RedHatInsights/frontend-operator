@@ -443,7 +443,7 @@ func (r *FrontendReconciliation) buildConfigAssetsJob(nn types.NamespacedName, s
 			"--min-asset-records", strconv.Itoa(minRecords), "--bucket", target.Bucket,
 			"--hostname", target.Hostname, "--port", target.Port, "--secure=" + strconv.FormatBool(target.Secure),
 			"--username", "$(PUSHCACHE_AWS_ACCESS_KEY_ID)", "--password", "$(PUSHCACHE_AWS_SECRET_ACCESS_KEY)"}
-		container.Env = append(targetCredentialEnvVars(target.LocalSecret), v1.EnvVar{Name: "AWS_REGION", Value: target.Region})
+		container.Env = targetCredentialEnvVars(target.LocalSecret)
 		job.Spec.Template.Spec.Containers = append(job.Spec.Template.Spec.Containers, *container)
 		job.Spec.Template.Annotations[PushCacheCredentialsChecksumAnnotation] += ":" + target.Checksum
 	}

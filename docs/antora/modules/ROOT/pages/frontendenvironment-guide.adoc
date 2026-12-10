@@ -507,7 +507,7 @@ spec:
         namespace: frontend-operator-system
 ----
 
-The Secret must contain `aws_access_key_id`, `aws_secret_access_key`, `aws_region`, `bucket`, and `endpoint`. The operator mirrors only the credentials into the upload namespace and references them from the Job. The primary destination remains unchanged; removing or changing a target replaces existing upload Jobs and republishes current assets. The target endpoint can be a hostname or an HTTP(S) URL with an optional port. Valpop discovers the bucket region through S3; it does not expose a region flag. Configuration assets are published to all configured targets as well.
+The Secret must contain `aws_access_key_id`, `aws_secret_access_key`, `aws_region`, `bucket`, and `endpoint`. The operator mirrors only the credentials into the upload namespace and references them from the Job. The primary destination remains unchanged; removing or changing a target replaces existing upload Jobs and republishes current assets. The endpoint must be a hostname with an optional port, without a URL scheme or path; connections use TLS. `aws_region` is validated for presence but is not passed to valpop. Valpop discovers the bucket region through S3, so the target credentials need `s3:GetBucketLocation` permission. Configuration assets are published to all configured targets as well.
 
 ==== Akamai Cache Busting
 

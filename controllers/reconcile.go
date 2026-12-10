@@ -56,8 +56,9 @@ type FrontendReconciliation struct {
 	// locales.json entries, set before the base ConfigMaps are populated
 	localesJSON []localeEntry
 	// Generated base and locale configuration; publication selects its own files.
-	configAssets     map[string]string
-	pushCacheTargets []pushCacheTarget
+	configAssets       map[string]string
+	pushCacheTargets   []pushCacheTarget
+	pushCacheTargetErr error
 }
 
 // setupConfigMapWithLabels creates a ConfigMap with the specified name and namespace,
@@ -147,15 +148,14 @@ func (r *FrontendReconciliation) run() error {
 			if err != nil {
 				return err
 			}
-			r.pushCacheTargets, err = r.resolvePushCacheTargets()
-			if err != nil {
-				return err
-			}
-			for _, target := range r.pushCacheTargets {
-				credentialChecksum += ":" + target.Checksum
-			}
-			if err := r.createOrUpdateJob(PushCacheJob, r.generatePushCacheJobName, r.populatePushCacheContainer, credentialChecksum); err != nil {
-				return err
+			r.pushCacheTargets, r.pushCacheTargetErr = r.resolvePushCacheTargets()
+			if r.pushCacheTargetErr == nil {
+				for _, target := range r.pushCacheTargets {
+					credentialChecksum += ":" + target.Checksum
+				}
+				if err := r.createOrUpdateJob(PushCacheJob, r.generatePushCacheJobName, r.populatePushCacheContainer, credentialChecksum); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -747,7 +747,7 @@ func (r *FrontendReconciliation) populatePushCacheContainer(j *batchv1.Job) erro
 			"--valpop-image", valpopImage, "--timeout", "172800", "--min-asset-records", strconv.Itoa(minAssetRecords),
 			"--bucket", target.Bucket, "--hostname", target.Hostname, "--port", target.Port, "--secure=" + strconv.FormatBool(target.Secure),
 			"--username", "$(PUSHCACHE_AWS_ACCESS_KEY_ID)", "--password", "$(PUSHCACHE_AWS_SECRET_ACCESS_KEY)"}
-		container.Env = append(targetCredentialEnvVars(target.LocalSecret), v1.EnvVar{Name: "AWS_REGION", Value: target.Region})
+		container.Env = targetCredentialEnvVars(target.LocalSecret)
 		j.Spec.Template.Spec.Containers = append(j.Spec.Template.Spec.Containers, *container)
 	}
 
@@ -1303,7 +1303,7 @@ func (r *FrontendReconciliation) manageExistingJob(jobName string, credentialChe
 	// migration), it must be deleted and recreated to remove exposed credentials.
 	// If it exists but is not from the current frontend image, valpop image, or is behind the cutoff timestamp, we delete it
 	credentialRotationRequired := credentialChecksum != "" &&
-		j.Spec.Template.Annotations[PushCacheCredentialsChecksumAnnotation] != credentialChecksum && !isJobFinished(j)
+		j.Spec.Template.Annotations[PushCacheCredentialsChecksumAnnotation] != credentialChecksum && !isJobComplete(j)
 	targetsChanged := credentialChecksum != "" && j.Annotations[pushCacheTargetsAnnotation] != pushCacheTargetsValue(r.pushCacheTargets)
 	if targetsChanged {
 		foregroundDeletion := metav1.DeletePropagationForeground
@@ -1326,6 +1326,15 @@ func (r *FrontendReconciliation) manageExistingJob(jobName string, credentialChe
 func isJobFinished(job *batchv1.Job) bool {
 	for _, condition := range job.Status.Conditions {
 		if condition.Status == v1.ConditionTrue && (condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed) {
+			return true
+		}
+	}
+	return false
+}
+
+func isJobComplete(job *batchv1.Job) bool {
+	for _, condition := range job.Status.Conditions {
+		if condition.Status == v1.ConditionTrue && condition.Type == batchv1.JobComplete {
 			return true
 		}
 	}

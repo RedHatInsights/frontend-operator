@@ -4,14 +4,17 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 
 	v1 "k8s.io/api/core/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 const pushCacheTargetsAnnotation = "pushcache-targets"
@@ -20,7 +23,6 @@ type pushCacheTarget struct {
 	SecretNamespace string `json:"secretNamespace"`
 	SecretName      string `json:"secretName"`
 	Bucket          string `json:"bucket"`
-	Region          string `json:"region"`
 	Hostname        string `json:"hostname"`
 	Port            string `json:"port"`
 	Secure          bool   `json:"secure"`
@@ -49,19 +51,15 @@ func (r *FrontendReconciliation) resolvePushCacheTargets() ([]pushCacheTarget, e
 			}
 		}
 		endpoint := string(secret.Data["endpoint"])
-		if !strings.Contains(endpoint, "://") {
-			endpoint = "https://" + endpoint
-		}
-		u, err := url.Parse(endpoint)
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		u, err := url.Parse("https://" + endpoint)
+		if err != nil || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(endpoint, "?#/@") || strings.HasSuffix(endpoint, ":") || (net.ParseIP(u.Hostname()) == nil && len(validation.IsDNS1123Subdomain(u.Hostname())) != 0) {
 			return nil, fmt.Errorf("push cache target Secret %s has invalid endpoint", ref)
 		}
 		port := u.Port()
 		if port == "" {
 			port = "443"
-			if u.Scheme == "http" {
-				port = "80"
-			}
+		} else if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return nil, fmt.Errorf("push cache target Secret %s has invalid endpoint port", ref)
 		}
 		digest := sha256.Sum256([]byte(ref.Namespace + "/" + ref.Name))
 		localName := fmt.Sprintf("pushcache-target-%x", digest[:12])
@@ -72,6 +70,18 @@ func (r *FrontendReconciliation) resolvePushCacheTargets() ([]pushCacheTarget, e
 		if k8serr.IsNotFound(err) {
 			local = &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace}, Type: v1.SecretTypeOpaque, Data: data}
 			err = r.Client.Create(r.Ctx, local)
+			if k8serr.IsAlreadyExists(err) {
+				reader := r.APIReader
+				if reader == nil {
+					reader = r.Client
+				}
+				local = &v1.Secret{}
+				err = reader.Get(r.Ctx, nn, local)
+				if err == nil && !reflect.DeepEqual(local.Data, data) {
+					local.Data = data
+					err = r.Client.Update(r.Ctx, local)
+				}
+			}
 		} else if err == nil && !reflect.DeepEqual(local.Data, data) {
 			local.Data = data
 			err = r.Client.Update(r.Ctx, local)
@@ -80,7 +90,7 @@ func (r *FrontendReconciliation) resolvePushCacheTargets() ([]pushCacheTarget, e
 			return nil, fmt.Errorf("mirror push cache target Secret %s: %w", ref, err)
 		}
 		checksum := sha256.Sum256(append(append([]byte{}, data["aws_access_key_id"]...), append([]byte{0}, data["aws_secret_access_key"]...)...))
-		targets = append(targets, pushCacheTarget{SecretNamespace: ref.Namespace, SecretName: ref.Name, Bucket: string(secret.Data["bucket"]), Region: string(secret.Data["aws_region"]), Hostname: u.Hostname(), Port: port, Secure: u.Scheme == "https", LocalSecret: localName, Checksum: fmt.Sprintf("%x", checksum)})
+		targets = append(targets, pushCacheTarget{SecretNamespace: ref.Namespace, SecretName: ref.Name, Bucket: string(secret.Data["bucket"]), Hostname: u.Hostname(), Port: port, Secure: true, LocalSecret: localName, Checksum: fmt.Sprintf("%x", checksum)})
 	}
 	return targets, nil
 }
