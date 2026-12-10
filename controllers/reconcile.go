@@ -1323,15 +1323,6 @@ func (r *FrontendReconciliation) manageExistingJob(jobName string, credentialChe
 	return true, nil
 }
 
-func isJobFinished(job *batchv1.Job) bool {
-	for _, condition := range job.Status.Conditions {
-		if condition.Status == v1.ConditionTrue && (condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed) {
-			return true
-		}
-	}
-	return false
-}
-
 func isJobComplete(job *batchv1.Job) bool {
 	for _, condition := range job.Status.Conditions {
 		if condition.Status == v1.ConditionTrue && condition.Type == batchv1.JobComplete {

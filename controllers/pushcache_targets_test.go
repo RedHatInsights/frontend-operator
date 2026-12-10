@@ -72,10 +72,10 @@ func TestPushCacheTargets(t *testing.T) {
 		t.Fatal(err)
 	}
 	configJob := r.buildConfigAssetsJob(types.NamespacedName{Name: "config", Namespace: "apps"}, []string{"snapshot"}, "hash", "publication", store)
-	if len(configJob.Spec.Template.Spec.Containers) != 2 || !strings.Contains(strings.Join(configJob.Spec.Template.Spec.Containers[1].Args, " "), "--bucket secondary") {
+	if len(configJob.Spec.Template.Spec.Containers) != 1 || !strings.Contains(strings.Join(configJob.Spec.Template.Spec.Containers[0].Args, " "), "--bucket secondary") {
 		t.Fatal("config assets must upload to the additional target")
 	}
-	secondaryConfig := configJob.Spec.Template.Spec.Containers[1]
+	secondaryConfig := configJob.Spec.Template.Spec.Containers[0]
 	if len(secondaryConfig.Command) != 1 || secondaryConfig.Command[0] != "valpop" {
 		t.Fatal("additional config uploader must invoke valpop directly")
 	}
@@ -324,9 +324,23 @@ func TestPushCacheTargetsConfigLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.FrontendEnvironment.Spec.PushCacheTargets = []crd.PushCacheTarget{{SecretRef: crd.PushCacheSecretRef{Name: secret.Name, Namespace: secret.Namespace}}}
-	additional := configAssetsJob(t, r)
-	if len(additional.Spec.Template.Spec.Containers) != 2 || primary.Spec.Template.Annotations[configAssetsPublicationAnnotation] == additional.Spec.Template.Annotations[configAssetsPublicationAnnotation] {
-		t.Fatal("adding a target must replace the completed config upload")
+	if _, err := r.reconcileConfigAssetsJob(); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := r.resolvePushCacheTargets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondary := *r
+	secondary.pushCacheTargets = targets
+	additional := &batchv1.Job{}
+	secondaryKey := types.NamespacedName{Name: secondary.configAssetsDestinationJobName(), Namespace: primary.Namespace}
+	if err := r.Client.Get(r.Ctx, secondaryKey, additional); err != nil {
+		t.Fatal(err)
+	}
+	unchanged := &batchv1.Job{}
+	if err := r.Client.Get(r.Ctx, client.ObjectKeyFromObject(primary), unchanged); err != nil || unchanged.ResourceVersion != primary.ResourceVersion {
+		t.Fatalf("adding target replaced primary: %v", err)
 	}
 	setConfigAssetsJobStatus(t, r, additional, batchv1.JobComplete)
 	secret.Data["aws_secret_access_key"] = []byte("rotated")
@@ -338,8 +352,166 @@ func TestPushCacheTargetsConfigLifecycle(t *testing.T) {
 		t.Fatalf("completed upload should survive credential rotation: %v %v", result, err)
 	}
 	r.FrontendEnvironment.Spec.PushCacheTargets = nil
+	for range 2 {
+		if _, err := r.reconcileConfigAssetsJob(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Client.Get(r.Ctx, secondaryKey, &batchv1.Job{}); !k8serr.IsNotFound(err) {
+		t.Fatalf("removed destination job remains: %v", err)
+	}
+	if err := r.Client.Get(r.Ctx, secondaryKey, &v1.ConfigMap{}); !k8serr.IsNotFound(err) {
+		t.Fatalf("removed destination snapshot remains: %v", err)
+	}
 	removed := configAssetsJob(t, r)
-	if len(removed.Spec.Template.Spec.Containers) != 1 || removed.Spec.Template.Annotations[configAssetsPublicationAnnotation] != primary.Spec.Template.Annotations[configAssetsPublicationAnnotation] {
-		t.Fatal("target removal must return to primary-only publication")
+	if removed.ResourceVersion != primary.ResourceVersion {
+		t.Fatal("target removal must not replace primary publication")
+	}
+}
+
+func TestConfigPrimaryProgressesDespiteTargetFailures(t *testing.T) {
+	r := configAssetsReconciliation(t)
+	r.FrontendEnvironment.Spec.PushCacheTargets = []crd.PushCacheTarget{{SecretRef: crd.PushCacheSecretRef{Name: "missing", Namespace: "operator"}}}
+	if _, err := r.reconcileConfigAssetsJob(); err == nil {
+		t.Fatal("missing target must be reported")
+	}
+	primary := &batchv1.Job{}
+	key := types.NamespacedName{Name: r.generateConfigAssetsJobName(), Namespace: r.Frontend.Namespace}
+	if err := r.Client.Get(r.Ctx, key, primary); err != nil {
+		t.Fatalf("primary was not published: %v", err)
+	}
+	setConfigAssetsJobStatus(t, r, primary, batchv1.JobComplete)
+	r.configAssets["fed-modules.json"] = `{"changed":{}}`
+	if _, err := r.reconcileConfigAssetsJob(); err == nil {
+		t.Fatal("missing target must still be reported")
+	}
+	if err := r.Client.Get(r.Ctx, key, &batchv1.Job{}); !k8serr.IsNotFound(err) {
+		t.Fatalf("stale primary must be replaced: %v", err)
+	}
+	replacement := &batchv1.Job{}
+	for range 4 {
+		if _, err := r.reconcileConfigAssetsJob(); err == nil {
+			t.Fatal("missing target must still be reported")
+		}
+		if err := r.Client.Get(r.Ctx, key, replacement); err == nil {
+			break
+		}
+	}
+	if replacement.Name == "" {
+		t.Fatal("primary replacement was not created")
+	}
+	if primary.Spec.Template.Annotations[configAssetsHashAnnotation] == replacement.Spec.Template.Annotations[configAssetsHashAnnotation] {
+		t.Fatal("primary content did not refresh")
+	}
+
+	secret := &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "missing", Namespace: "operator"}, Data: map[string][]byte{
+		"aws_access_key_id": []byte("access"), "aws_secret_access_key": []byte("secret"), "aws_region": []byte("region"), "bucket": []byte("bucket"), "endpoint": []byte("s3.example.test"),
+	}}
+	if err := r.Client.Create(r.Ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.reconcileConfigAssetsJob(); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := r.resolvePushCacheTargets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondary := *r
+	secondary.pushCacheTargets = targets
+	secondaryJob := &batchv1.Job{}
+	secondaryKey := types.NamespacedName{Name: secondary.configAssetsDestinationJobName(), Namespace: key.Namespace}
+	if err := r.Client.Get(r.Ctx, secondaryKey, secondaryJob); err != nil {
+		t.Fatal(err)
+	}
+	setConfigAssetsJobStatus(t, r, secondaryJob, batchv1.JobFailed)
+	setConfigAssetsJobStatus(t, r, replacement, batchv1.JobComplete)
+	if _, err := r.reconcileConfigAssetsJob(); err == nil || !strings.Contains(err.Error(), "failed") {
+		t.Fatalf("secondary failure must be reported: %v", err)
+	}
+	unchanged := &batchv1.Job{}
+	if err := r.Client.Get(r.Ctx, key, unchanged); err != nil || unchanged.ResourceVersion != replacement.ResourceVersion {
+		t.Fatalf("secondary failure disrupted primary: %v", err)
+	}
+}
+
+func TestPushCacheMirrorLifecycleSharedAndInUse(t *testing.T) {
+	r := configAssetsReconciliation(t)
+	ref := crd.PushCacheSecretRef{Name: "shared", Namespace: "operator"}
+	r.FrontendEnvironment.Spec.PushCacheTargets = []crd.PushCacheTarget{{SecretRef: ref}}
+	other := r.FrontendEnvironment.DeepCopy()
+	other.Name, other.UID = "other", "other-uid"
+	for _, env := range []*crd.FrontendEnvironment{r.FrontendEnvironment, other} {
+		if err := r.Client.Create(r.Ctx, env.DeepCopy()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	peer := &crd.Frontend{ObjectMeta: metav1.ObjectMeta{Name: "peer", Namespace: r.Frontend.Namespace}, Spec: crd.FrontendSpec{EnvName: other.Name}}
+	if err := r.Client.Create(r.Ctx, peer); err != nil {
+		t.Fatal(err)
+	}
+	source := &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: ref.Name, Namespace: ref.Namespace}, Data: map[string][]byte{
+		"aws_access_key_id": []byte("access"), "aws_secret_access_key": []byte("secret"), "aws_region": []byte("region"), "bucket": []byte("bucket"), "endpoint": []byte("s3.example.test"),
+	}}
+	if err := r.Client.Create(r.Ctx, source); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := r.resolvePushCacheTargets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := types.NamespacedName{Name: targets[0].LocalSecret, Namespace: r.Frontend.Namespace}
+	mirror := &v1.Secret{}
+	if err := r.Client.Get(r.Ctx, key, mirror); err != nil {
+		t.Fatal(err)
+	}
+	if mirror.Labels[pushCacheMirrorLabel] != "true" || len(mirror.OwnerReferences) != 2 || mirror.OwnerReferences[0].Controller != nil {
+		t.Fatalf("shared mirror ownership incorrect: %+v", mirror.OwnerReferences)
+	}
+	r.FrontendEnvironment.Spec.PushCacheTargets = nil
+	if _, err := r.cleanupPushCacheMirrors(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Client.Get(r.Ctx, key, mirror); err != nil || len(mirror.OwnerReferences) != 1 || mirror.OwnerReferences[0].Name != other.Name {
+		t.Fatalf("remaining environment must retain mirror: %v", err)
+	}
+	if err := r.Client.Get(r.Ctx, client.ObjectKeyFromObject(other), other); err != nil {
+		t.Fatal(err)
+	}
+	other.Spec.PushCacheTargets = nil
+	if err := r.Client.Update(r.Ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "old-upload", Namespace: key.Namespace}, Spec: batchv1.JobSpec{Template: v1.PodTemplateSpec{Spec: v1.PodSpec{Containers: []v1.Container{{Name: "upload", Env: targetCredentialEnvVars(key.Name)}}}}}}
+	if err := r.Client.Create(r.Ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := r.cleanupPushCacheMirrors(); err != nil || !pending {
+		t.Fatal(err)
+	}
+	if err := r.Client.Get(r.Ctx, key, mirror); err != nil {
+		t.Fatalf("active job lost credentials: %v", err)
+	}
+	if err := r.Client.Delete(r.Ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "old-upload-pod", Namespace: key.Namespace}, Spec: v1.PodSpec{Containers: []v1.Container{{Name: "upload", Env: targetCredentialEnvVars(key.Name)}}}}
+	if err := r.Client.Create(r.Ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := r.cleanupPushCacheMirrors(); err != nil || !pending {
+		t.Fatal(err)
+	}
+	if err := r.Client.Get(r.Ctx, key, mirror); err != nil {
+		t.Fatalf("active pod lost credentials: %v", err)
+	}
+	if err := r.Client.Delete(r.Ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := r.cleanupPushCacheMirrors(); err != nil || pending {
+		t.Fatal(err)
+	}
+	if err := r.Client.Get(r.Ctx, key, mirror); !k8serr.IsNotFound(err) {
+		t.Fatalf("orphan mirror not removed: %v", err)
 	}
 }

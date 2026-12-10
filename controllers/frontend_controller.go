@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -272,8 +273,10 @@ func (r *FrontendReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// Publishing shared configuration must not prevent pruning resources that a
 	// Frontend no longer needs, even when the upload is misconfigured or fails.
 	configAssetsResult, configErr := configAssetsReconciliation.reconcileConfigAssetsJob()
-	if configErr == nil {
-		configErr = configAssetsReconciliation.pushCacheTargetErr
+	mirrorsPending, mirrorErr := configAssetsReconciliation.cleanupPushCacheMirrors()
+	configErr = errors.Join(configErr, configAssetsReconciliation.pushCacheTargetErr, mirrorErr)
+	if mirrorsPending && configAssetsResult.RequeueAfter == 0 {
+		configAssetsResult.RequeueAfter = configAssetsPollInterval
 	}
 	if configErr != nil {
 		if err := SetFrontendConditions(ctx, r.Client, &frontend, crd.ReconciliationFailed, configErr); err != nil {
