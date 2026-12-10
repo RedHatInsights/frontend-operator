@@ -292,6 +292,39 @@ func TestPushCacheTargetsBackfillCompletedJob(t *testing.T) {
 	}
 }
 
+func TestPushCacheJobReplacementPropagation(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		targetChanged bool
+		policy        metav1.DeletionPropagation
+	}{
+		{"target change", true, metav1.DeletePropagationForeground},
+		{"stale image", false, metav1.DeletePropagationBackground},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "job", Namespace: "apps"}}
+			base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(job).Build()
+			deletes := 0
+			c := interceptor.NewClient(base, interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				deletes++
+				policy := (&client.DeleteOptions{}).ApplyOptions(opts).PropagationPolicy
+				if policy == nil || *policy != tc.policy {
+					t.Fatalf("unexpected propagation: %v", policy)
+				}
+				return c.Delete(ctx, obj, opts...)
+			}})
+			r := &FrontendReconciliation{Client: c, Ctx: context.Background(), Frontend: &crd.Frontend{ObjectMeta: metav1.ObjectMeta{Namespace: "apps"}, Spec: crd.FrontendSpec{Image: "current"}}, FrontendEnvironment: &crd.FrontendEnvironment{}}
+			if tc.targetChanged {
+				r.pushCacheTargets = []pushCacheTarget{{Bucket: "new"}}
+			}
+			skip, err := r.manageExistingJob(job.Name, "checksum")
+			if skip || (err != nil) != tc.targetChanged || deletes != 1 {
+				t.Fatalf("skip=%v err=%v deletes=%d", skip, err, deletes)
+			}
+		})
+	}
+}
+
 func TestPushCacheTargetSecretWithClowderNameEnqueues(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := crd.AddToScheme(scheme); err != nil {

@@ -1305,18 +1305,19 @@ func (r *FrontendReconciliation) manageExistingJob(jobName string, credentialChe
 	credentialRotationRequired := credentialChecksum != "" &&
 		j.Spec.Template.Annotations[PushCacheCredentialsChecksumAnnotation] != credentialChecksum && !isJobComplete(j)
 	targetsChanged := credentialChecksum != "" && j.Annotations[pushCacheTargetsAnnotation] != pushCacheTargetsValue(r.pushCacheTargets)
-	if targetsChanged {
-		foregroundDeletion := metav1.DeletePropagationForeground
-		if err := r.Client.Delete(r.Ctx, j, &client.DeleteOptions{PropagationPolicy: &foregroundDeletion}); client.IgnoreNotFound(err) != nil {
-			return false, err
+	if targetsChanged || !isJobUsingSecretKeyRef(j) || !r.isJobFromCurrentFrontendImage(j) || !r.isJobFromCurrentValpopImage(j) || r.isJobBehindCutoffTimestamp(j, jobName, r.FrontendEnvironment.Spec.DeployCutoffTimestampPushCache) || credentialRotationRequired {
+		policy := metav1.DeletePropagationBackground
+		if targetsChanged {
+			// Wait for old uploader pods before publishing to changed destinations.
+			policy = metav1.DeletePropagationForeground
 		}
-		return false, fmt.Errorf("job %s has changed push cache targets and is being replaced", jobName)
-	}
-	if !isJobUsingSecretKeyRef(j) || !r.isJobFromCurrentFrontendImage(j) || !r.isJobFromCurrentValpopImage(j) || r.isJobBehindCutoffTimestamp(j, jobName, r.FrontendEnvironment.Spec.DeployCutoffTimestampPushCache) || credentialRotationRequired {
-		backgroundDeletion := metav1.DeletePropagationBackground
-		return false, r.Client.Delete(r.Ctx, j, &client.DeleteOptions{
-			PropagationPolicy: &backgroundDeletion,
-		})
+		err := r.Client.Delete(r.Ctx, j, &client.DeleteOptions{PropagationPolicy: &policy})
+		if targetsChanged {
+			if err = client.IgnoreNotFound(err); err == nil {
+				return false, fmt.Errorf("job %s has changed push cache targets and is being replaced", jobName)
+			}
+		}
+		return false, err
 	}
 
 	// If it exists and is from the current images we return true and no error

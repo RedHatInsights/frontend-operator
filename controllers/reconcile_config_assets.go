@@ -432,7 +432,7 @@ func (r *FrontendReconciliation) configAssetsLabels(name string) map[string]stri
 
 // Finalization only needs to clean up the deleting Frontend's shared upload.
 // Generated configuration is rebuilt by the normal reconciliation path; do not
-// scan publisher Jobs and ConfigMaps on every Frontend reconcile.
+// scan publisher Jobs and ConfigMaps until the last Frontend is deleted.
 func (r *FrontendReconciler) cleanupConfigAssetsForDeletedFrontend(ctx context.Context, frontend *crd.Frontend) (ctrl.Result, error) {
 	environment := &crd.FrontendEnvironment{}
 	if err := r.Client.Get(ctx, client.ObjectKey{Name: frontend.Spec.EnvName}, environment); err != nil {
@@ -453,7 +453,7 @@ func (r *FrontendReconciler) cleanupConfigAssetsForDeletedFrontend(ctx context.C
 		}
 	}
 	reconciliation := &FrontendReconciliation{
-		Ctx: ctx, Client: r.Client, Frontend: frontend, FrontendEnvironment: environment,
+		Ctx: ctx, Client: r.Client, APIReader: reader, Frontend: frontend, FrontendEnvironment: environment,
 	}
 	result, err := reconciliation.cleanupConfigAssets()
 	if err != nil || result.RequeueAfter > 0 {
