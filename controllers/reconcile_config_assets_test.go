@@ -298,16 +298,21 @@ func TestConfigAssetsCleanupAfterLastFrontendDeletion(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// The replacement cleanup must not list all publisher resources.
+	// Cleanup scans only publisher resources for this environment/namespace.
 	c := interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			switch list.(type) {
 			case *batchv1.JobList:
-				t.Fatal("finalization must not scan publisher Jobs")
+				options := (&client.ListOptions{}).ApplyOptions(opts)
+				value, exact := options.LabelSelector.RequiresExactMatch("frontendenv")
+				if options.Namespace != job.Namespace || !exact || value != r.Frontend.Spec.EnvName {
+					t.Fatal("job cleanup must be scoped to the environment and namespace")
+				}
 			case *v1.ConfigMapList:
 				options := (&client.ListOptions{}).ApplyOptions(opts)
 				value, exact := options.LabelSelector.RequiresExactMatch(configAssetsUploadLabel)
-				if options.Namespace != job.Namespace || !exact || value != job.Name {
+				env, envExact := options.LabelSelector.RequiresExactMatch("frontendenv")
+				if options.Namespace != job.Namespace || ((!exact || value != job.Name) && (!envExact || env != r.Frontend.Spec.EnvName)) {
 					t.Fatal("snapshot cleanup must be scoped to the exact upload and namespace")
 				}
 			}
@@ -353,6 +358,68 @@ func TestConfigAssetsCleanupAfterLastFrontendDeletion(t *testing.T) {
 	}
 }
 
+func TestDeletedFrontendMirrorCleanupUsesDirectReader(t *testing.T) {
+	r := configAssetsReconciliation(t)
+	ref := crd.PushCacheSecretRef{Name: "shared", Namespace: "operator"}
+	r.FrontendEnvironment.Spec.PushCacheTargets = []crd.PushCacheTarget{{SecretRef: ref}}
+	other := r.FrontendEnvironment.DeepCopy()
+	other.Name, other.UID = "other", "other-uid"
+	peer := &crd.Frontend{ObjectMeta: metav1.ObjectMeta{Name: "peer", Namespace: r.Frontend.Namespace}, Spec: crd.FrontendSpec{EnvName: other.Name}}
+	r.Frontend.Finalizers = []string{frontendFinalizer}
+	for _, obj := range []client.Object{r.FrontendEnvironment.DeepCopy(), other, r.Frontend.DeepCopy(), peer} {
+		if err := r.Client.Create(r.Ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	name := pushCacheMirrorName(types.NamespacedName{Name: ref.Name, Namespace: ref.Namespace})
+	mirror := &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: r.Frontend.Namespace, Labels: map[string]string{pushCacheMirrorLabel: "true"}, OwnerReferences: []metav1.OwnerReference{{APIVersion: crd.GroupVersion.String(), Kind: "FrontendEnvironment", Name: r.FrontendEnvironment.Name, UID: r.FrontendEnvironment.UID}}}}
+	if err := r.Client.Create(r.Ctx, mirror); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Client.Delete(r.Ctx, r.Frontend); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Client.Get(r.Ctx, client.ObjectKeyFromObject(r.Frontend), r.Frontend); err != nil {
+		t.Fatal(err)
+	}
+	directSecretLists := 0
+	reader := interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		if _, ok := list.(*v1.SecretList); ok {
+			directSecretLists++
+		}
+		return c.List(ctx, list, opts...)
+	}})
+	reconciler := &FrontendReconciler{Client: r.Client, APIReader: reader}
+	result, err := reconciler.cleanupConfigAssetsForDeletedFrontend(r.Ctx, r.Frontend)
+	if err != nil || result.RequeueAfter != 0 || directSecretLists != 1 {
+		t.Fatalf("cleanup=%+v err=%v direct lists=%d", result, err, directSecretLists)
+	}
+	if err := r.Client.Get(r.Ctx, client.ObjectKeyFromObject(mirror), mirror); err != nil || len(mirror.OwnerReferences) != 1 || mirror.OwnerReferences[0].Name != other.Name {
+		t.Fatalf("shared mirror was not retained for peer: %v", err)
+	}
+}
+
+func TestPruneConfigDestinationsKeepsForeignResources(t *testing.T) {
+	r := configAssetsReconciliation(t)
+	labels := r.configAssetsLabels("foreign")
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "foreign", Namespace: r.Frontend.Namespace, Labels: labels}}
+	cm := &v1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "foreign", Namespace: r.Frontend.Namespace, Labels: labels}}
+	for _, obj := range []client.Object{job, cm} {
+		if err := r.Client.Create(r.Ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err := r.pruneConfigAssetsDestinations(nil)
+	if err != nil || result.RequeueAfter != 0 {
+		t.Fatalf("prune=%+v err=%v", result, err)
+	}
+	for _, obj := range []client.Object{job, cm} {
+		if err := r.Client.Get(r.Ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			t.Fatalf("foreign resource deleted: %v", err)
+		}
+	}
+}
+
 // largeConfigAsset is one file of which two cannot share a ConfigMap.
 var largeConfigAsset = `{"key":"` + strings.Repeat("x", 700*1024) + `"}`
 
@@ -392,7 +459,7 @@ func TestConfigAssetsLargeSnapshots(t *testing.T) {
 		t.Fatal("did not shrink snapshots")
 	}
 	list := &v1.ConfigMapList{}
-	if err := r.Client.List(r.Ctx, list, client.InNamespace(job.Namespace), client.MatchingLabels(r.configAssetsLabels())); err != nil {
+	if err := r.Client.List(r.Ctx, list, client.InNamespace(job.Namespace), client.MatchingLabels(r.configAssetsLabels(job.Name))); err != nil {
 		t.Fatal(err)
 	}
 	if len(list.Items) != 1 {
@@ -404,7 +471,7 @@ func TestConfigAssetsLargeSnapshots(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := r.Client.List(r.Ctx, list, client.InNamespace(job.Namespace), client.MatchingLabels(r.configAssetsLabels())); err != nil {
+	if err := r.Client.List(r.Ctx, list, client.InNamespace(job.Namespace), client.MatchingLabels(r.configAssetsLabels(job.Name))); err != nil {
 		t.Fatal(err)
 	}
 	if len(list.Items) != 0 {
@@ -447,7 +514,7 @@ func TestConfigAssetsCleanupWithoutBaseSnapshot(t *testing.T) {
 				t.Fatal(err)
 			}
 			list := &v1.ConfigMapList{}
-			if err := r.Client.List(r.Ctx, list, client.MatchingLabels(r.configAssetsLabels())); err != nil {
+			if err := r.Client.List(r.Ctx, list, client.MatchingLabels(r.configAssetsLabels(job.Name))); err != nil {
 				t.Fatal(err)
 			}
 			if len(list.Items) != 0 {

@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -251,7 +252,11 @@ func (r *FrontendReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		client.MatchingLabels{"frontend": frontend.Name},
 	}
 
-	err = cache.Reconcile(frontend.GetUID(), opts...)
+	// A missing target leaves the existing upload Job out of this cache. Do not
+	// prune it until target resolution succeeds, but apply unrelated resources.
+	if configAssetsReconciliation.pushCacheTargetErr == nil {
+		err = cache.Reconcile(frontend.GetUID(), opts...)
+	}
 	if err != nil {
 		log.Info("Reconcile error", "error", err)
 		if sErr := SetFrontendConditions(ctx, r.Client, &frontend, crd.ReconciliationFailed, err); sErr != nil {
@@ -268,6 +273,11 @@ func (r *FrontendReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// Publishing shared configuration must not prevent pruning resources that a
 	// Frontend no longer needs, even when the upload is misconfigured or fails.
 	configAssetsResult, configErr := configAssetsReconciliation.reconcileConfigAssetsJob()
+	mirrorsPending, mirrorErr := configAssetsReconciliation.cleanupPushCacheMirrors()
+	configErr = errors.Join(configErr, configAssetsReconciliation.pushCacheTargetErr, mirrorErr)
+	if mirrorsPending && configAssetsResult.RequeueAfter == 0 {
+		configAssetsResult.RequeueAfter = configAssetsPollInterval
+	}
 	if configErr != nil {
 		if err := SetFrontendConditions(ctx, r.Client, &frontend, crd.ReconciliationFailed, configErr); err != nil {
 			return ctrl.Result{}, fmt.Errorf("error setting status after config publication error: %w", err)
@@ -491,7 +501,24 @@ func (r *FrontendReconciler) frontendsToEnqueueUponFrontendDeletion() handler.Ma
 func (r *FrontendReconciler) frontendsToEnqueueUponObjectStoreSecretUpdate() handler.MapFunc {
 	return func(ctx context.Context, obj client.Object) []reconcile.Request {
 		secret, ok := obj.(*v1.Secret)
-		if !ok || !isObjectStoreCredentialSecret(secret) {
+		if !ok {
+			return nil
+		}
+		primary := isObjectStoreCredentialSecret(secret)
+		affected := map[string]bool{}
+		environments := &crd.FrontendEnvironmentList{}
+		if err := r.Client.List(ctx, environments); err != nil {
+			r.Log.Error(err, "Failed to list FrontendEnvironments for object store Secret update")
+			return nil
+		}
+		for _, environment := range environments.Items {
+			for _, target := range environment.Spec.PushCacheTargets {
+				if target.SecretRef.Name == secret.Name && target.SecretRef.Namespace == secret.Namespace {
+					affected[environment.Name] = true
+				}
+			}
+		}
+		if !primary && len(affected) == 0 {
 			return nil
 		}
 
@@ -505,7 +532,8 @@ func (r *FrontendReconciler) frontendsToEnqueueUponObjectStoreSecretUpdate() han
 		requests := make([]reconcile.Request, 0, len(frontends.Items))
 		for i := range frontends.Items {
 			frontend := &frontends.Items[i]
-			if clowderSecret && frontend.Namespace != secret.Namespace && frontend.Spec.EnvName != secret.Namespace {
+			primaryApplies := primary && (!clowderSecret || frontend.Namespace == secret.Namespace || frontend.Spec.EnvName == secret.Namespace)
+			if !primaryApplies && !affected[frontend.Spec.EnvName] {
 				continue
 			}
 			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{

@@ -495,6 +495,20 @@ spec:
 
 When enabled, the operator uploads frontend assets and generated JSON configuration to object storage using `valpopImage`. Configuration uploads also run when container deployments are disabled. See xref:config-assets-guide.adoc[Publishing generated configuration].
 
+To publish to an additional bucket, reference a Secret accessible to the operator:
+
+[source,yaml]
+----
+spec:
+  enablePushCache: true
+  pushCacheTargets:
+    - secretRef:
+        name: stage-hcm-frontend-cloudfront-s3-creds
+        namespace: frontend-operator-system
+----
+
+The Secret must contain `aws_access_key_id`, `aws_secret_access_key`, `aws_region`, `bucket`, and `endpoint`. The operator mirrors only the credentials into the upload namespace and references them from the Job. Mirrored Secrets are shared by environments using the same target and removed when no longer referenced by an environment, Job, or Pod. The primary destination remains unchanged; removing or changing a target replaces frontend asset upload Jobs and republishes current assets. The endpoint must be a hostname with an optional port, without a URL scheme or path; connections use TLS. `aws_region` is validated for presence but is not passed to valpop. Valpop discovers the bucket region through S3, so the target credentials need `s3:GetBucketLocation` permission. Configuration assets use a separate upload Job for each destination; secondary failures do not prevent primary publication.
+
 ==== Akamai Cache Busting
 
 Configure Akamai CDN cache busting:
