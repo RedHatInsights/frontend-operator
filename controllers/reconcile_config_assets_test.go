@@ -482,3 +482,26 @@ func TestConfigAssetsCleanupWithoutBaseSnapshot(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigDestinationPruningReadsLiveOnlyWhenNeeded(t *testing.T) {
+	r := configAssetsReconciliation(t)
+	liveLists := 0
+	r.APIReader = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		liveLists++
+		return c.List(ctx, list, opts...)
+	}})
+	allowed := map[string]bool{"current": true}
+	if _, err := r.pruneConfigAssetsDestinations(r.Client, allowed, true); err != nil || liveLists != 0 {
+		t.Fatalf("empty prune: live lists=%d err=%v", liveLists, err)
+	}
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "stale", Namespace: r.Frontend.Namespace, Labels: r.configAssetsLabels("stale"), OwnerReferences: []metav1.OwnerReference{r.FrontendEnvironment.MakeOwnerReference()}}}
+	if err := r.Client.Create(r.Ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.pruneConfigAssetsDestinations(r.Client, allowed, true); err != nil || liveLists != 2 {
+		t.Fatalf("stale prune: live lists=%d err=%v", liveLists, err)
+	}
+	if err := r.Client.Get(r.Ctx, client.ObjectKeyFromObject(job), &batchv1.Job{}); !k8serr.IsNotFound(err) {
+		t.Fatalf("stale job remains: %v", err)
+	}
+}

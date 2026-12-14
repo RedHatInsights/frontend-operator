@@ -252,11 +252,7 @@ func (r *FrontendReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		client.MatchingLabels{"frontend": frontend.Name},
 	}
 
-	// A missing target leaves the existing upload Job out of this cache. Do not
-	// prune it until target resolution succeeds, but apply unrelated resources.
-	if configAssetsReconciliation.pushCacheTargetErr == nil {
-		err = cache.Reconcile(frontend.GetUID(), opts...)
-	}
+	err = cache.Reconcile(frontend.GetUID(), opts...)
 	if err != nil {
 		log.Info("Reconcile error", "error", err)
 		if sErr := SetFrontendConditions(ctx, r.Client, &frontend, crd.ReconciliationFailed, err); sErr != nil {
@@ -273,7 +269,7 @@ func (r *FrontendReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// Publishing shared configuration must not prevent pruning resources that a
 	// Frontend no longer needs, even when the upload is misconfigured or fails.
 	configAssetsResult, configErr := configAssetsReconciliation.reconcileConfigAssetsJob()
-	configErr = errors.Join(configErr, configAssetsReconciliation.pushCacheTargetErr)
+	configErr = errors.Join(configErr, configAssetsReconciliation.pushCacheTargetErr, configAssetsReconciliation.pruneStalePushCacheMirrors())
 	if configErr != nil {
 		if err := SetFrontendConditions(ctx, r.Client, &frontend, crd.ReconciliationFailed, configErr); err != nil {
 			return ctrl.Result{}, fmt.Errorf("error setting status after config publication error: %w", err)

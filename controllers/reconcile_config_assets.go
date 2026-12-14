@@ -181,7 +181,7 @@ func (r *FrontendReconciliation) ownsConfigAsset(obj client.Object) bool {
 }
 
 // reconcileConfigAssetsJob runs after ApplyAll and pruning, independently of
-// frontend image deployment. Keep one Job per environment/namespace.
+// frontend image deployment. Keep one Job per destination in each namespace.
 // Foreground deletion prevents a previous uploader from finishing after its
 // replacement. The immutable snapshot binds the Job's identity to its bytes.
 func (r *FrontendReconciliation) reconcileConfigAssetsJob() (ctrl.Result, error) {
@@ -325,8 +325,8 @@ func configAssetsJobIsStale(current, desired *batchv1.Job) bool {
 	return !isJobComplete(current) && actual[PushCacheCredentialsChecksumAnnotation] != wanted[PushCacheCredentialsChecksumAnnotation]
 }
 
-// Delete old destination Jobs before their immutable snapshots. Read through
-// the API so a cached list cannot cause a snapshot to be removed too early.
+// Delete old destination Jobs before their immutable snapshots. Check the
+// cache first and verify with live reads when pruning is needed.
 func (r *FrontendReconciliation) pruneConfigAssetsDestinations(reader client.Reader, allowed map[string]bool, verifyLive bool) (ctrl.Result, error) {
 	labels := client.MatchingLabels{"frontendenv": r.Frontend.Spec.EnvName, "component": configAssetsComponent}
 	jobs := &batchv1.JobList{}
@@ -462,7 +462,7 @@ func (r *FrontendReconciler) cleanupConfigAssetsForDeletedFrontend(ctx context.C
 		}
 	}
 	reconciliation := &FrontendReconciliation{
-		Ctx: ctx, Client: r.Client, APIReader: reader, Frontend: frontend, FrontendEnvironment: environment,
+		Ctx: ctx, Client: r.Client, Frontend: frontend, FrontendEnvironment: environment,
 	}
 	result, err := reconciliation.cleanupConfigAssets()
 	if err != nil || result.RequeueAfter > 0 {

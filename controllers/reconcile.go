@@ -149,13 +149,11 @@ func (r *FrontendReconciliation) run() error {
 			if err != nil {
 				return err
 			}
-			if r.pushCacheTargetErr == nil {
-				for _, target := range r.pushCacheTargets {
-					credentialChecksum += ":" + target.Checksum
-				}
-				if err := r.createOrUpdateJob(PushCacheJob, r.generatePushCacheJobName, r.populatePushCacheContainer, credentialChecksum); err != nil {
-					return err
-				}
+			for _, target := range r.pushCacheTargets {
+				credentialChecksum += ":" + target.Checksum
+			}
+			if err := r.createOrUpdateJob(PushCacheJob, r.generatePushCacheJobName, r.populatePushCacheContainer, credentialChecksum); err != nil {
+				return err
 			}
 		}
 	}
@@ -1295,6 +1293,12 @@ func (r *FrontendReconciliation) manageExistingJob(jobName string, credentialChe
 	// Return an error so the controller requeues until deletion completes.
 	if !j.GetDeletionTimestamp().IsZero() {
 		return false, fmt.Errorf("job %s is terminating, will retry", jobName)
+	}
+	// Preserve current uploads while targets are unresolved; stale jobs are
+	// replaced primary-only and backfilled when targets resolve.
+	if r.pushCacheTargetErr != nil && isJobUsingSecretKeyRef(j) && r.isJobFromCurrentFrontendImage(j) &&
+		r.isJobFromCurrentValpopImage(j) && !r.isJobBehindCutoffTimestamp(j, jobName, r.FrontendEnvironment.Spec.DeployCutoffTimestampPushCache) {
+		return true, nil
 	}
 
 	// If the Job still uses plaintext credential values (legacy, pre-secretKeyRef

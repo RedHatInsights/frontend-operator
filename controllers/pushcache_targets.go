@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	crd "github.com/RedHatInsights/frontend-operator/api/v1alpha1"
 	v1 "k8s.io/api/core/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -70,7 +71,55 @@ func (r *FrontendReconciliation) deletePushCacheMirror() error {
 		return client.IgnoreNotFound(err)
 	}
 	if r.ownsConfigAsset(secret) {
-		return client.IgnoreNotFound(r.Client.Delete(r.Ctx, secret))
+		return client.IgnoreNotFound(r.Client.Delete(r.Ctx, secret, &client.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &secret.UID}}))
+	}
+	return nil
+}
+
+// pruneStalePushCacheMirrors removes old environment mirrors after reassignment.
+func (r *FrontendReconciliation) pruneStalePushCacheMirrors() error {
+	secrets := &v1.SecretList{}
+	if err := r.Client.List(r.Ctx, secrets, client.InNamespace(r.Frontend.Namespace)); err != nil {
+		return err
+	}
+	var candidates []*v1.Secret
+	for i := range secrets.Items {
+		secret := &secrets.Items[i]
+		if !strings.HasPrefix(secret.Name, "pushcache-targets-") {
+			continue
+		}
+		for _, owner := range secret.OwnerReferences {
+			if owner.Kind == "FrontendEnvironment" && owner.Name != r.FrontendEnvironment.Name {
+				candidates = append(candidates, secret)
+				break
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	frontends := &crd.FrontendList{}
+	if err := r.configAssetsReader().List(r.Ctx, frontends, client.InNamespace(r.Frontend.Namespace)); err != nil {
+		return err
+	}
+	active := map[string]bool{r.FrontendEnvironment.Name: true}
+	for _, frontend := range frontends.Items {
+		if frontend.DeletionTimestamp.IsZero() {
+			active[frontend.Spec.EnvName] = true
+		}
+	}
+	for _, secret := range candidates {
+		keep := false
+		for _, owner := range secret.OwnerReferences {
+			if owner.Kind == "FrontendEnvironment" && active[owner.Name] {
+				keep = true
+			}
+		}
+		if !keep {
+			if err := client.IgnoreNotFound(r.Client.Delete(r.Ctx, secret, &client.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &secret.UID}})); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
