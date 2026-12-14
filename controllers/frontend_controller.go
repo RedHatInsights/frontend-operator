@@ -273,11 +273,7 @@ func (r *FrontendReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// Publishing shared configuration must not prevent pruning resources that a
 	// Frontend no longer needs, even when the upload is misconfigured or fails.
 	configAssetsResult, configErr := configAssetsReconciliation.reconcileConfigAssetsJob()
-	mirrorsPending, mirrorErr := configAssetsReconciliation.cleanupPushCacheMirrors()
-	configErr = errors.Join(configErr, configAssetsReconciliation.pushCacheTargetErr, mirrorErr)
-	if mirrorsPending && configAssetsResult.RequeueAfter == 0 {
-		configAssetsResult.RequeueAfter = configAssetsPollInterval
-	}
+	configErr = errors.Join(configErr, configAssetsReconciliation.pushCacheTargetErr)
 	if configErr != nil {
 		if err := SetFrontendConditions(ctx, r.Client, &frontend, crd.ReconciliationFailed, configErr); err != nil {
 			return ctrl.Result{}, fmt.Errorf("error setting status after config publication error: %w", err)
@@ -509,7 +505,6 @@ func (r *FrontendReconciler) frontendsToEnqueueUponObjectStoreSecretUpdate() han
 		environments := &crd.FrontendEnvironmentList{}
 		if err := r.Client.List(ctx, environments); err != nil {
 			r.Log.Error(err, "Failed to list FrontendEnvironments for object store Secret update")
-			return nil
 		}
 		for _, environment := range environments.Items {
 			for _, target := range environment.Spec.PushCacheTargets {

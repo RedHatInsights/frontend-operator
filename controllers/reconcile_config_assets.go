@@ -190,45 +190,40 @@ func (r *FrontendReconciliation) reconcileConfigAssetsJob() (ctrl.Result, error)
 	}
 	// Primary publication must progress even if resolving or uploading to a
 	// secondary destination fails. Each destination has its own Job/snapshot.
-	primary := *r
-	primary.pushCacheTargets = nil
-	result, primaryErr := primary.reconcileConfigAssetsDestination()
-	targets, targetErr := r.resolvePushCacheTargets()
-	if targetErr != nil {
-		return result, errors.Join(primaryErr, targetErr)
+	result, primaryErr := r.reconcileConfigAssetsDestination(nil)
+	if r.pushCacheTargetErr != nil {
+		return result, primaryErr
 	}
 	allowed := map[string]bool{r.generateConfigAssetsJobName(): true}
-	for _, target := range targets {
-		secondary := *r
-		secondary.pushCacheTargets = []pushCacheTarget{target}
-		name := secondary.configAssetsDestinationJobName()
+	for i := range r.pushCacheTargets {
+		target := &r.pushCacheTargets[i]
+		name := r.configAssetsDestinationJobName(target)
 		allowed[name] = true
-		next, err := secondary.reconcileConfigAssetsDestination()
+		next, err := r.reconcileConfigAssetsDestination(target)
 		primaryErr = errors.Join(primaryErr, err)
 		if next.RequeueAfter > 0 && (result.RequeueAfter == 0 || next.RequeueAfter < result.RequeueAfter) {
 			result = next
 		}
 	}
-	pruneResult, err := r.pruneConfigAssetsDestinations(allowed)
+	pruneResult, err := r.pruneConfigAssetsDestinations(r.Client, allowed, true)
 	if pruneResult.RequeueAfter > 0 && result.RequeueAfter == 0 {
 		result = pruneResult
 	}
 	return result, errors.Join(primaryErr, err)
 }
 
-func (r *FrontendReconciliation) configAssetsDestinationJobName() string {
+func (r *FrontendReconciliation) configAssetsDestinationJobName(target *pushCacheTarget) string {
 	base := r.generateConfigAssetsJobName()
-	if len(r.pushCacheTargets) == 0 {
+	if target == nil {
 		return base
 	}
-	target := r.pushCacheTargets[0]
 	digest := sha256.Sum256([]byte(r.Frontend.Spec.EnvName + "/" + target.SecretNamespace + "/" + target.SecretName))
 	return fmt.Sprintf("config-target-%x", digest[:12])
 }
 
-func (r *FrontendReconciliation) reconcileConfigAssetsDestination() (ctrl.Result, error) {
+func (r *FrontendReconciliation) reconcileConfigAssetsDestination(target *pushCacheTarget) (ctrl.Result, error) {
 	wait := ctrl.Result{RequeueAfter: configAssetsPollInterval}
-	nn := types.NamespacedName{Name: r.configAssetsDestinationJobName(), Namespace: r.Frontend.Namespace}
+	nn := types.NamespacedName{Name: r.configAssetsDestinationJobName(target), Namespace: r.Frontend.Namespace}
 	job := &batchv1.Job{}
 	err := r.configAssetsReader().Get(r.Ctx, nn, job)
 	if err != nil && !k8serr.IsNotFound(err) {
@@ -266,8 +261,8 @@ func (r *FrontendReconciliation) reconcileConfigAssetsDestination() (ctrl.Result
 		"bucket": *store.Name, "hostname": *store.Endpoint, "port": *store.Port,
 		"tls": strconv.FormatBool(*store.TLS), "cache-max-age": configAssetsCacheMaxAge,
 	}
-	if targets := pushCacheTargetsValue(r.pushCacheTargets); targets != "" {
-		publicationSettings[pushCacheTargetsAnnotation] = targets
+	if target != nil {
+		publicationSettings[pushCacheTargetsAnnotation] = pushCacheTargetsValue([]pushCacheTarget{*target})
 	}
 	publicationHash, err := createConfigmapHash([]map[string]string{files, publicationSettings})
 	if err != nil {
@@ -275,7 +270,7 @@ func (r *FrontendReconciliation) reconcileConfigAssetsDestination() (ctrl.Result
 	}
 	snapshots := splitConfigAssets(files)
 	snapshotNames := configAssetsSnapshotNames(nn.Name, len(snapshots))
-	desired := r.buildConfigAssetsJob(nn, snapshotNames, contentHash, publicationHash, store)
+	desired := r.buildConfigAssetsJob(nn, snapshotNames, contentHash, publicationHash, store, target)
 	if exists {
 		if configAssetsJobIsStale(job, desired) {
 			return wait, r.deleteConfigAssetsJob(job)
@@ -305,7 +300,7 @@ func (r *FrontendReconciliation) reconcileConfigAssetsDestination() (ctrl.Result
 	}
 	for i, snapshot := range snapshots {
 		key := types.NamespacedName{Name: snapshotNames[i], Namespace: nn.Namespace}
-		ready, err := r.ensureConfigAssetsSnapshot(key, snapshot)
+		ready, err := r.ensureConfigAssetsSnapshot(key, nn.Name, snapshot)
 		if err != nil || !ready {
 			return wait, err
 		}
@@ -332,12 +327,30 @@ func configAssetsJobIsStale(current, desired *batchv1.Job) bool {
 
 // Delete old destination Jobs before their immutable snapshots. Read through
 // the API so a cached list cannot cause a snapshot to be removed too early.
-func (r *FrontendReconciliation) pruneConfigAssetsDestinations(allowed map[string]bool) (ctrl.Result, error) {
-	reader := r.configAssetsReader()
+func (r *FrontendReconciliation) pruneConfigAssetsDestinations(reader client.Reader, allowed map[string]bool, verifyLive bool) (ctrl.Result, error) {
 	labels := client.MatchingLabels{"frontendenv": r.Frontend.Spec.EnvName, "component": configAssetsComponent}
 	jobs := &batchv1.JobList{}
 	if err := reader.List(r.Ctx, jobs, client.InNamespace(r.Frontend.Namespace), labels); err != nil {
 		return ctrl.Result{}, err
+	}
+	maps := &v1.ConfigMapList{}
+	if err := reader.List(r.Ctx, maps, client.InNamespace(r.Frontend.Namespace), labels); err != nil {
+		return ctrl.Result{}, err
+	}
+	if verifyLive && r.APIReader != nil {
+		stale := false
+		for i := range jobs.Items {
+			job := &jobs.Items[i]
+			stale = stale || (!allowed[job.Name] && r.ownsConfigAsset(job))
+		}
+		for i := range maps.Items {
+			cm := &maps.Items[i]
+			name := cm.Labels[configAssetsUploadLabel]
+			stale = stale || (name != "" && !allowed[name] && r.ownsConfigAsset(cm))
+		}
+		if stale {
+			return r.pruneConfigAssetsDestinations(r.APIReader, allowed, false)
+		}
 	}
 	for i := range jobs.Items {
 		job := &jobs.Items[i]
@@ -350,10 +363,6 @@ func (r *FrontendReconciliation) pruneConfigAssetsDestinations(allowed map[strin
 			}
 		}
 		return ctrl.Result{RequeueAfter: configAssetsPollInterval}, nil
-	}
-	maps := &v1.ConfigMapList{}
-	if err := reader.List(r.Ctx, maps, client.InNamespace(r.Frontend.Namespace), labels); err != nil {
-		return ctrl.Result{}, err
 	}
 	for i := range maps.Items {
 		cm := &maps.Items[i]
@@ -388,7 +397,7 @@ func (r *FrontendReconciliation) cleanupConfigAssets() (ctrl.Result, error) {
 	if err := r.pruneConfigAssetsSnapshots(r.Client, nn, nil); err != nil {
 		return ctrl.Result{}, err
 	}
-	return r.pruneConfigAssetsDestinations(nil)
+	return r.pruneConfigAssetsDestinations(r.Client, nil, false)
 }
 
 func (r *FrontendReconciliation) deleteConfigAssetsJob(job *batchv1.Job) error {
@@ -399,7 +408,7 @@ func (r *FrontendReconciliation) deleteConfigAssetsJob(job *batchv1.Job) error {
 	return client.IgnoreNotFound(err)
 }
 
-func (r *FrontendReconciliation) ensureConfigAssetsSnapshot(nn types.NamespacedName, files map[string]string) (bool, error) {
+func (r *FrontendReconciliation) ensureConfigAssetsSnapshot(nn types.NamespacedName, uploadName string, files map[string]string) (bool, error) {
 	cm := &v1.ConfigMap{}
 	err := r.configAssetsReader().Get(r.Ctx, nn, cm)
 	if err == nil {
@@ -418,7 +427,7 @@ func (r *FrontendReconciliation) ensureConfigAssetsSnapshot(nn types.NamespacedN
 		return false, err
 	}
 	cm = &v1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace, Labels: r.configAssetsLabels(r.configAssetsDestinationJobName()),
+		ObjectMeta: metav1.ObjectMeta{Name: nn.Name, Namespace: nn.Namespace, Labels: r.configAssetsLabels(uploadName),
 			OwnerReferences: []metav1.OwnerReference{r.FrontendEnvironment.MakeOwnerReference()}},
 		Immutable: utils.TruePtr(), Data: maps.Clone(files),
 	}
@@ -459,14 +468,10 @@ func (r *FrontendReconciler) cleanupConfigAssetsForDeletedFrontend(ctx context.C
 	if err != nil || result.RequeueAfter > 0 {
 		return result, err
 	}
-	pending, err := reconciliation.cleanupPushCacheMirrors()
-	if pending {
-		result.RequeueAfter = configAssetsPollInterval
-	}
-	return result, err
+	return result, reconciliation.deletePushCacheMirror()
 }
 
-func (r *FrontendReconciliation) buildConfigAssetsJob(nn types.NamespacedName, snapshotNames []string, contentHash, publicationHash string, store *ObjectStoreBucket) *batchv1.Job {
+func (r *FrontendReconciliation) buildConfigAssetsJob(nn types.NamespacedName, snapshotNames []string, contentHash, publicationHash string, store *ObjectStoreBucket, target *pushCacheTarget) *batchv1.Job {
 	image := r.FrontendEnvironment.Spec.ValpopImage
 	snapshots := make([]v1.VolumeProjection, 0, len(snapshotNames))
 	for _, name := range snapshotNames {
@@ -520,15 +525,13 @@ func (r *FrontendReconciliation) buildConfigAssetsJob(nn types.NamespacedName, s
 			},
 		},
 	}
-	for i, target := range r.pushCacheTargets {
+	if target != nil {
 		container := job.Spec.Template.Spec.Containers[0].DeepCopy()
-		container.Name = fmt.Sprintf("valpop-config-%d", i+1)
-		container.Args = []string{"populate", "-r", "config", "-s", "/assets", "-i", "config:" + publicationHash,
+		container.Name = "valpop-config-1"
+		container.Args = append([]string{"populate", "-r", "config", "-s", "/assets", "-i", "config:" + publicationHash,
 			"--valpop-image", image, "--cache-max-age", configAssetsCacheMaxAge, "--timeout", "172800",
-			"--min-asset-records", strconv.Itoa(minRecords), "--bucket", target.Bucket,
-			"--hostname", target.Hostname, "--port", target.Port, "--secure=" + strconv.FormatBool(target.Secure),
-			"--username", "$(PUSHCACHE_AWS_ACCESS_KEY_ID)", "--password", "$(PUSHCACHE_AWS_SECRET_ACCESS_KEY)"}
-		container.Env = targetCredentialEnvVars(target.LocalSecret)
+			"--min-asset-records", strconv.Itoa(minRecords)}, target.valpopArgs()...)
+		container.Env = targetCredentialEnvVars(target.LocalSecret, target.KeyPrefix)
 		job.Spec.Template.Spec.Containers = []v1.Container{*container}
 		job.Spec.Template.Annotations[PushCacheCredentialsChecksumAnnotation] = target.Checksum
 	}

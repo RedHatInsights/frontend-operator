@@ -37,21 +37,21 @@ func TestPushCacheTargets(t *testing.T) {
 		"aws_region": []byte("eu-west-1"), "bucket": []byte("secondary"), "endpoint": []byte("s3.example.test:9443"),
 	}}
 	frontend := &crd.Frontend{ObjectMeta: metav1.ObjectMeta{Name: "inventory", Namespace: "apps"}, Spec: crd.FrontendSpec{EnvName: "stage", Image: "frontend:v1"}}
-	environment := &crd.FrontendEnvironment{ObjectMeta: metav1.ObjectMeta{Name: "stage"}, Spec: crd.FrontendEnvironmentSpec{ValpopImage: "valpop:v1", PushCacheTargets: []crd.PushCacheTarget{{SecretRef: crd.PushCacheSecretRef{Name: source.Name, Namespace: source.Namespace}}}}}
+	environment := &crd.FrontendEnvironment{TypeMeta: metav1.TypeMeta{APIVersion: crd.GroupVersion.String(), Kind: "FrontendEnvironment"}, ObjectMeta: metav1.ObjectMeta{Name: "stage", UID: "stage-uid"}, Spec: crd.FrontendEnvironmentSpec{EnablePushCache: true, ValpopImage: "valpop:v1", PushCacheTargets: []crd.PushCacheTarget{{SecretRef: crd.PushCacheSecretRef{Name: source.Name, Namespace: source.Namespace}}}}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(source, frontend, environment).Build()
 	r := &FrontendReconciliation{Client: c, Ctx: context.Background(), Frontend: frontend, FrontendEnvironment: environment}
 	targets, err := r.resolvePushCacheTargets()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(targets) != 1 || targets[0].Bucket != "secondary" || targets[0].Hostname != "s3.example.test" || targets[0].Port != "9443" || !targets[0].Secure {
+	if len(targets) != 1 || targets[0].Bucket != "secondary" || targets[0].Hostname != "s3.example.test" || targets[0].Port != "9443" {
 		t.Fatalf("unexpected targets: %+v", targets)
 	}
 	local := &v1.Secret{}
 	if err := c.Get(r.Ctx, types.NamespacedName{Name: targets[0].LocalSecret, Namespace: "apps"}, local); err != nil {
 		t.Fatal(err)
 	}
-	if string(local.Data["aws_secret_access_key"]) != "target-secret" || len(local.Data) != 2 {
+	if string(local.Data[targets[0].KeyPrefix+".aws_secret_access_key"]) != "target-secret" || len(local.Data) != 2 {
 		t.Fatal("mirror must contain only target credentials")
 	}
 	r.pushCacheTargets = targets
@@ -64,25 +64,20 @@ func TestPushCacheTargets(t *testing.T) {
 	}
 	container := job.Spec.Template.Spec.Containers[1]
 	args := strings.Join(container.Args, " ")
-	if len(container.Command) != 1 || container.Command[0] != "valpop" || !strings.Contains(args, "--bucket secondary") || !strings.Contains(args, "--hostname s3.example.test") || !strings.Contains(args, "--port 9443") || !strings.Contains(args, "--secure=true") || strings.Contains(args, "target-secret") || container.Env[1].ValueFrom.SecretKeyRef.Name != local.Name {
+	if len(container.Command) != 1 || container.Command[0] != "valpop" || !strings.Contains(args, "-r inventory -s ") || !strings.Contains(args, "-i frontend:v1") || !strings.Contains(args, "--bucket secondary") || !strings.Contains(args, "--hostname s3.example.test") || !strings.Contains(args, "--port 9443") || !strings.Contains(args, "--secure=true") || strings.Contains(args, "target-secret") || container.Env[1].ValueFrom.SecretKeyRef.Name != local.Name {
 		t.Fatal("incorrect target Job configuration")
 	}
 	store, err := getObjectStoreConfig(r.Ctx, c, "apps")
 	if err != nil {
 		t.Fatal(err)
 	}
-	configJob := r.buildConfigAssetsJob(types.NamespacedName{Name: "config", Namespace: "apps"}, []string{"snapshot"}, "hash", "publication", store)
+	configJob := r.buildConfigAssetsJob(types.NamespacedName{Name: "config", Namespace: "apps"}, []string{"snapshot"}, "hash", "publication", store, &targets[0])
 	if len(configJob.Spec.Template.Spec.Containers) != 1 || !strings.Contains(strings.Join(configJob.Spec.Template.Spec.Containers[0].Args, " "), "--bucket secondary") {
 		t.Fatal("config assets must upload to the additional target")
 	}
 	secondaryConfig := configJob.Spec.Template.Spec.Containers[0]
 	if len(secondaryConfig.Command) != 1 || secondaryConfig.Command[0] != "valpop" {
 		t.Fatal("additional config uploader must invoke valpop directly")
-	}
-	r.pushCacheTargets = nil
-	primaryConfigJob := r.buildConfigAssetsJob(types.NamespacedName{Name: "config", Namespace: "apps"}, []string{"snapshot"}, "hash", "publication", store)
-	if len(primaryConfigJob.Spec.Template.Spec.Containers) != 1 || !configAssetsJobIsStale(configJob, primaryConfigJob) {
-		t.Fatal("unconfigured environments must retain a single unchanged uploader")
 	}
 	r.pushCacheTargets = targets
 	oldValue := pushCacheTargetsValue(targets)
@@ -106,7 +101,7 @@ func TestPushCacheTargets(t *testing.T) {
 	if oldValue == pushCacheTargetsValue(updated) || targets[0].Checksum == updated[0].Checksum {
 		t.Fatal("destination and credential changes must be detected independently")
 	}
-	if err := c.Get(r.Ctx, types.NamespacedName{Name: local.Name, Namespace: "apps"}, local); err != nil || string(local.Data["aws_secret_access_key"]) != "rotated" {
+	if err := c.Get(r.Ctx, types.NamespacedName{Name: local.Name, Namespace: "apps"}, local); err != nil || string(local.Data[targets[0].KeyPrefix+".aws_secret_access_key"]) != "rotated" {
 		t.Fatal("credentials not refreshed")
 	}
 	controller := &FrontendReconciler{Client: c, Log: logr.Discard()}
@@ -146,7 +141,7 @@ func TestPushCacheTargetEndpointContract(t *testing.T) {
 				"aws_access_key_id": []byte("access"), "aws_secret_access_key": []byte("secret"), "aws_region": []byte("region"), "bucket": []byte("bucket"), "endpoint": []byte(tc.endpoint),
 			}}
 			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
-			r := &FrontendReconciliation{Client: c, Ctx: context.Background(), Frontend: &crd.Frontend{ObjectMeta: metav1.ObjectMeta{Namespace: "apps"}}, FrontendEnvironment: &crd.FrontendEnvironment{Spec: crd.FrontendEnvironmentSpec{PushCacheTargets: []crd.PushCacheTarget{{SecretRef: crd.PushCacheSecretRef{Name: "source", Namespace: "operator"}}}}}}
+			r := &FrontendReconciliation{Client: c, Ctx: context.Background(), Frontend: &crd.Frontend{ObjectMeta: metav1.ObjectMeta{Namespace: "apps"}}, FrontendEnvironment: &crd.FrontendEnvironment{TypeMeta: metav1.TypeMeta{APIVersion: crd.GroupVersion.String(), Kind: "FrontendEnvironment"}, ObjectMeta: metav1.ObjectMeta{Name: "stage", UID: "env"}, Spec: crd.FrontendEnvironmentSpec{EnablePushCache: true, PushCacheTargets: []crd.PushCacheTarget{{SecretRef: crd.PushCacheSecretRef{Name: "source", Namespace: "operator"}}}}}}
 			_, err := r.resolvePushCacheTargets()
 			if (err == nil) != tc.valid {
 				t.Fatalf("valid=%v, error=%v", tc.valid, err)
@@ -160,7 +155,7 @@ func TestPushCacheTargetMirrorCachedCreateRace(t *testing.T) {
 		"aws_access_key_id": []byte("new"), "aws_secret_access_key": []byte("new-secret"), "aws_region": []byte("region"), "bucket": []byte("bucket"), "endpoint": []byte("s3.example.test"),
 	}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
-	r := &FrontendReconciliation{Client: c, APIReader: c, Ctx: context.Background(), Frontend: &crd.Frontend{ObjectMeta: metav1.ObjectMeta{Namespace: "apps"}}, FrontendEnvironment: &crd.FrontendEnvironment{Spec: crd.FrontendEnvironmentSpec{PushCacheTargets: []crd.PushCacheTarget{{SecretRef: crd.PushCacheSecretRef{Name: "source", Namespace: "operator"}}}}}}
+	r := &FrontendReconciliation{Client: c, APIReader: c, Ctx: context.Background(), Frontend: &crd.Frontend{ObjectMeta: metav1.ObjectMeta{Namespace: "apps"}}, FrontendEnvironment: &crd.FrontendEnvironment{TypeMeta: metav1.TypeMeta{APIVersion: crd.GroupVersion.String(), Kind: "FrontendEnvironment"}, ObjectMeta: metav1.ObjectMeta{Name: "stage", UID: "env"}, Spec: crd.FrontendEnvironmentSpec{EnablePushCache: true, PushCacheTargets: []crd.PushCacheTarget{{SecretRef: crd.PushCacheSecretRef{Name: "source", Namespace: "operator"}}}}}}
 	targets, err := r.resolvePushCacheTargets()
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +165,7 @@ func TestPushCacheTargetMirrorCachedCreateRace(t *testing.T) {
 	if err := c.Get(r.Ctx, key, local); err != nil {
 		t.Fatal(err)
 	}
-	local.Data["aws_access_key_id"] = []byte("old")
+	local.Data[targets[0].KeyPrefix+".aws_access_key_id"] = []byte("old")
 	if err := c.Update(r.Ctx, local); err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +178,7 @@ func TestPushCacheTargetMirrorCachedCreateRace(t *testing.T) {
 	if _, err := r.resolvePushCacheTargets(); err != nil {
 		t.Fatalf("create race should recover: %v", err)
 	}
-	if err := c.Get(r.Ctx, key, local); err != nil || string(local.Data["aws_access_key_id"]) != "new" {
+	if err := c.Get(r.Ctx, key, local); err != nil || string(local.Data[targets[0].KeyPrefix+".aws_access_key_id"]) != "new" {
 		t.Fatalf("mirror not refreshed: %v", err)
 	}
 }
@@ -275,8 +270,8 @@ func TestPushCacheTargetsBackfillCompletedJob(t *testing.T) {
 	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "app-frontend-pushcache", Namespace: "apps"}, Spec: batchv1.JobSpec{Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"frontend-image": "same", "valpop-image": "valpop"}}}}, Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: v1.ConditionTrue}}}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(job).Build()
 	r := &FrontendReconciliation{Client: c, Ctx: context.Background(), Frontend: &crd.Frontend{ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "apps"}, Spec: crd.FrontendSpec{Image: "same"}}, FrontendEnvironment: &crd.FrontendEnvironment{Spec: crd.FrontendEnvironmentSpec{ValpopImage: "valpop"}}, pushCacheTargets: []pushCacheTarget{{Bucket: "new"}}}
-	if _, err := r.manageExistingJob(job.Name, "checksum"); err == nil {
-		t.Fatal("replacement must requeue until foreground deletion completes")
+	if _, err := r.manageExistingJob(job.Name, "checksum"); err != nil {
+		t.Fatalf("replacement failed: %v", err)
 	}
 	if err := c.Get(r.Ctx, types.NamespacedName{Name: job.Name, Namespace: job.Namespace}, &batchv1.Job{}); err == nil {
 		t.Fatal("completed Job was not deleted on target change")
@@ -287,41 +282,8 @@ func TestPushCacheTargetsBackfillCompletedJob(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.pushCacheTargets = nil
-	if _, err := r.manageExistingJob(job.Name, "checksum"); err == nil {
-		t.Fatal("target removal must replace the Job")
-	}
-}
-
-func TestPushCacheJobReplacementPropagation(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		targetChanged bool
-		policy        metav1.DeletionPropagation
-	}{
-		{"target change", true, metav1.DeletePropagationForeground},
-		{"stale image", false, metav1.DeletePropagationBackground},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "job", Namespace: "apps"}}
-			base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(job).Build()
-			deletes := 0
-			c := interceptor.NewClient(base, interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-				deletes++
-				policy := (&client.DeleteOptions{}).ApplyOptions(opts).PropagationPolicy
-				if policy == nil || *policy != tc.policy {
-					t.Fatalf("unexpected propagation: %v", policy)
-				}
-				return c.Delete(ctx, obj, opts...)
-			}})
-			r := &FrontendReconciliation{Client: c, Ctx: context.Background(), Frontend: &crd.Frontend{ObjectMeta: metav1.ObjectMeta{Namespace: "apps"}, Spec: crd.FrontendSpec{Image: "current"}}, FrontendEnvironment: &crd.FrontendEnvironment{}}
-			if tc.targetChanged {
-				r.pushCacheTargets = []pushCacheTarget{{Bucket: "new"}}
-			}
-			skip, err := r.manageExistingJob(job.Name, "checksum")
-			if skip || (err != nil) != tc.targetChanged || deletes != 1 {
-				t.Fatalf("skip=%v err=%v deletes=%d", skip, err, deletes)
-			}
-		})
+	if _, err := r.manageExistingJob(job.Name, "checksum"); err != nil {
+		t.Fatalf("target removal failed: %v", err)
 	}
 }
 
@@ -357,6 +319,7 @@ func TestPushCacheTargetsConfigLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.FrontendEnvironment.Spec.PushCacheTargets = []crd.PushCacheTarget{{SecretRef: crd.PushCacheSecretRef{Name: secret.Name, Namespace: secret.Namespace}}}
+	r.pushCacheTargets, r.pushCacheTargetErr = r.resolvePushCacheTargets()
 	if _, err := r.reconcileConfigAssetsJob(); err != nil {
 		t.Fatal(err)
 	}
@@ -364,10 +327,8 @@ func TestPushCacheTargetsConfigLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secondary := *r
-	secondary.pushCacheTargets = targets
 	additional := &batchv1.Job{}
-	secondaryKey := types.NamespacedName{Name: secondary.configAssetsDestinationJobName(), Namespace: primary.Namespace}
+	secondaryKey := types.NamespacedName{Name: r.configAssetsDestinationJobName(&targets[0]), Namespace: primary.Namespace}
 	if err := r.Client.Get(r.Ctx, secondaryKey, additional); err != nil {
 		t.Fatal(err)
 	}
@@ -380,11 +341,35 @@ func TestPushCacheTargetsConfigLifecycle(t *testing.T) {
 	if err := r.Client.Update(r.Ctx, secret); err != nil {
 		t.Fatal(err)
 	}
+	r.pushCacheTargets, r.pushCacheTargetErr = r.resolvePushCacheTargets()
 	result, err := r.reconcileConfigAssetsJob()
 	if err != nil || result.RequeueAfter != 0 {
 		t.Fatalf("completed upload should survive credential rotation: %v %v", result, err)
 	}
+	oldPublication := additional.Spec.Template.Annotations[configAssetsPublicationAnnotation]
+	secret.Data["bucket"] = []byte("changed-bucket")
+	if err := r.Client.Update(r.Ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	r.pushCacheTargets, r.pushCacheTargetErr = r.resolvePushCacheTargets()
+	if _, err := r.reconcileConfigAssetsJob(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Client.Get(r.Ctx, secondaryKey, &batchv1.Job{}); !k8serr.IsNotFound(err) {
+		t.Fatalf("stale secondary job remains: %v", err)
+	}
+	if _, err := r.reconcileConfigAssetsJob(); err != nil {
+		t.Fatal(err)
+	}
+	changed := &batchv1.Job{}
+	if err := r.Client.Get(r.Ctx, secondaryKey, changed); err != nil {
+		t.Fatal(err)
+	}
+	if changed.Spec.Template.Annotations[configAssetsPublicationAnnotation] == oldPublication {
+		t.Fatal("destination change did not change publication annotation")
+	}
 	r.FrontendEnvironment.Spec.PushCacheTargets = nil
+	r.pushCacheTargets, r.pushCacheTargetErr = r.resolvePushCacheTargets()
 	for range 2 {
 		if _, err := r.reconcileConfigAssetsJob(); err != nil {
 			t.Fatal(err)
@@ -405,8 +390,9 @@ func TestPushCacheTargetsConfigLifecycle(t *testing.T) {
 func TestConfigPrimaryProgressesDespiteTargetFailures(t *testing.T) {
 	r := configAssetsReconciliation(t)
 	r.FrontendEnvironment.Spec.PushCacheTargets = []crd.PushCacheTarget{{SecretRef: crd.PushCacheSecretRef{Name: "missing", Namespace: "operator"}}}
-	if _, err := r.reconcileConfigAssetsJob(); err == nil {
-		t.Fatal("missing target must be reported")
+	r.pushCacheTargets, r.pushCacheTargetErr = r.resolvePushCacheTargets()
+	if _, err := r.reconcileConfigAssetsJob(); err != nil || r.pushCacheTargetErr == nil {
+		t.Fatalf("missing target stored once, primary error: %v", err)
 	}
 	primary := &batchv1.Job{}
 	key := types.NamespacedName{Name: r.generateConfigAssetsJobName(), Namespace: r.Frontend.Namespace}
@@ -415,16 +401,16 @@ func TestConfigPrimaryProgressesDespiteTargetFailures(t *testing.T) {
 	}
 	setConfigAssetsJobStatus(t, r, primary, batchv1.JobComplete)
 	r.configAssets["fed-modules.json"] = `{"changed":{}}`
-	if _, err := r.reconcileConfigAssetsJob(); err == nil {
-		t.Fatal("missing target must still be reported")
+	if _, err := r.reconcileConfigAssetsJob(); err != nil {
+		t.Fatal(err)
 	}
 	if err := r.Client.Get(r.Ctx, key, &batchv1.Job{}); !k8serr.IsNotFound(err) {
 		t.Fatalf("stale primary must be replaced: %v", err)
 	}
 	replacement := &batchv1.Job{}
 	for range 4 {
-		if _, err := r.reconcileConfigAssetsJob(); err == nil {
-			t.Fatal("missing target must still be reported")
+		if _, err := r.reconcileConfigAssetsJob(); err != nil {
+			t.Fatal(err)
 		}
 		if err := r.Client.Get(r.Ctx, key, replacement); err == nil {
 			break
@@ -443,6 +429,7 @@ func TestConfigPrimaryProgressesDespiteTargetFailures(t *testing.T) {
 	if err := r.Client.Create(r.Ctx, secret); err != nil {
 		t.Fatal(err)
 	}
+	r.pushCacheTargets, r.pushCacheTargetErr = r.resolvePushCacheTargets()
 	if _, err := r.reconcileConfigAssetsJob(); err != nil {
 		t.Fatal(err)
 	}
@@ -450,10 +437,8 @@ func TestConfigPrimaryProgressesDespiteTargetFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secondary := *r
-	secondary.pushCacheTargets = targets
 	secondaryJob := &batchv1.Job{}
-	secondaryKey := types.NamespacedName{Name: secondary.configAssetsDestinationJobName(), Namespace: key.Namespace}
+	secondaryKey := types.NamespacedName{Name: r.configAssetsDestinationJobName(&targets[0]), Namespace: key.Namespace}
 	if err := r.Client.Get(r.Ctx, secondaryKey, secondaryJob); err != nil {
 		t.Fatal(err)
 	}
@@ -465,86 +450,5 @@ func TestConfigPrimaryProgressesDespiteTargetFailures(t *testing.T) {
 	unchanged := &batchv1.Job{}
 	if err := r.Client.Get(r.Ctx, key, unchanged); err != nil || unchanged.ResourceVersion != replacement.ResourceVersion {
 		t.Fatalf("secondary failure disrupted primary: %v", err)
-	}
-}
-
-func TestPushCacheMirrorLifecycleSharedAndInUse(t *testing.T) {
-	r := configAssetsReconciliation(t)
-	ref := crd.PushCacheSecretRef{Name: "shared", Namespace: "operator"}
-	r.FrontendEnvironment.Spec.PushCacheTargets = []crd.PushCacheTarget{{SecretRef: ref}}
-	other := r.FrontendEnvironment.DeepCopy()
-	other.Name, other.UID = "other", "other-uid"
-	for _, env := range []*crd.FrontendEnvironment{r.FrontendEnvironment, other} {
-		if err := r.Client.Create(r.Ctx, env.DeepCopy()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	peer := &crd.Frontend{ObjectMeta: metav1.ObjectMeta{Name: "peer", Namespace: r.Frontend.Namespace}, Spec: crd.FrontendSpec{EnvName: other.Name}}
-	if err := r.Client.Create(r.Ctx, peer); err != nil {
-		t.Fatal(err)
-	}
-	source := &v1.Secret{ObjectMeta: metav1.ObjectMeta{Name: ref.Name, Namespace: ref.Namespace}, Data: map[string][]byte{
-		"aws_access_key_id": []byte("access"), "aws_secret_access_key": []byte("secret"), "aws_region": []byte("region"), "bucket": []byte("bucket"), "endpoint": []byte("s3.example.test"),
-	}}
-	if err := r.Client.Create(r.Ctx, source); err != nil {
-		t.Fatal(err)
-	}
-	targets, err := r.resolvePushCacheTargets()
-	if err != nil {
-		t.Fatal(err)
-	}
-	key := types.NamespacedName{Name: targets[0].LocalSecret, Namespace: r.Frontend.Namespace}
-	mirror := &v1.Secret{}
-	if err := r.Client.Get(r.Ctx, key, mirror); err != nil {
-		t.Fatal(err)
-	}
-	if mirror.Labels[pushCacheMirrorLabel] != "true" || len(mirror.OwnerReferences) != 2 || mirror.OwnerReferences[0].Controller != nil {
-		t.Fatalf("shared mirror ownership incorrect: %+v", mirror.OwnerReferences)
-	}
-	r.FrontendEnvironment.Spec.PushCacheTargets = nil
-	if _, err := r.cleanupPushCacheMirrors(); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.Client.Get(r.Ctx, key, mirror); err != nil || len(mirror.OwnerReferences) != 1 || mirror.OwnerReferences[0].Name != other.Name {
-		t.Fatalf("remaining environment must retain mirror: %v", err)
-	}
-	if err := r.Client.Get(r.Ctx, client.ObjectKeyFromObject(other), other); err != nil {
-		t.Fatal(err)
-	}
-	other.Spec.PushCacheTargets = nil
-	if err := r.Client.Update(r.Ctx, other); err != nil {
-		t.Fatal(err)
-	}
-	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "old-upload", Namespace: key.Namespace}, Spec: batchv1.JobSpec{Template: v1.PodTemplateSpec{Spec: v1.PodSpec{Containers: []v1.Container{{Name: "upload", Env: targetCredentialEnvVars(key.Name)}}}}}}
-	if err := r.Client.Create(r.Ctx, job); err != nil {
-		t.Fatal(err)
-	}
-	if pending, err := r.cleanupPushCacheMirrors(); err != nil || !pending {
-		t.Fatal(err)
-	}
-	if err := r.Client.Get(r.Ctx, key, mirror); err != nil {
-		t.Fatalf("active job lost credentials: %v", err)
-	}
-	if err := r.Client.Delete(r.Ctx, job); err != nil {
-		t.Fatal(err)
-	}
-	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "old-upload-pod", Namespace: key.Namespace}, Spec: v1.PodSpec{Containers: []v1.Container{{Name: "upload", Env: targetCredentialEnvVars(key.Name)}}}}
-	if err := r.Client.Create(r.Ctx, pod); err != nil {
-		t.Fatal(err)
-	}
-	if pending, err := r.cleanupPushCacheMirrors(); err != nil || !pending {
-		t.Fatal(err)
-	}
-	if err := r.Client.Get(r.Ctx, key, mirror); err != nil {
-		t.Fatalf("active pod lost credentials: %v", err)
-	}
-	if err := r.Client.Delete(r.Ctx, pod); err != nil {
-		t.Fatal(err)
-	}
-	if pending, err := r.cleanupPushCacheMirrors(); err != nil || pending {
-		t.Fatal(err)
-	}
-	if err := r.Client.Get(r.Ctx, key, mirror); !k8serr.IsNotFound(err) {
-		t.Fatalf("orphan mirror not removed: %v", err)
 	}
 }

@@ -117,6 +117,7 @@ func (r *FrontendReconciliation) run() error {
 
 	var annotationHashes []map[string]string
 	annotationHashes = append(annotationHashes, map[string]string{"configHash": configHash})
+	r.pushCacheTargets, r.pushCacheTargetErr = r.resolvePushCacheTargets()
 
 	if r.FrontendEnvironment.Spec.DisableContainerDeployments {
 		r.Log.Info("Container deployments disabled by FrontendEnvironment",
@@ -148,7 +149,6 @@ func (r *FrontendReconciliation) run() error {
 			if err != nil {
 				return err
 			}
-			r.pushCacheTargets, r.pushCacheTargetErr = r.resolvePushCacheTargets()
 			if r.pushCacheTargetErr == nil {
 				for _, target := range r.pushCacheTargets {
 					credentialChecksum += ":" + target.Checksum
@@ -743,11 +743,9 @@ func (r *FrontendReconciliation) populatePushCacheContainer(j *batchv1.Job) erro
 		container := pushCacheContainer.DeepCopy()
 		container.Name = fmt.Sprintf("valpop-pushcache-%d", i+1)
 		container.Command = []string{"valpop"}
-		container.Args = []string{"populate", "-r", r.Frontend.Name, "-s", assetsPath, "-i", r.Frontend.Spec.Image,
-			"--valpop-image", valpopImage, "--timeout", "172800", "--min-asset-records", strconv.Itoa(minAssetRecords),
-			"--bucket", target.Bucket, "--hostname", target.Hostname, "--port", target.Port, "--secure=" + strconv.FormatBool(target.Secure),
-			"--username", "$(PUSHCACHE_AWS_ACCESS_KEY_ID)", "--password", "$(PUSHCACHE_AWS_SECRET_ACCESS_KEY)"}
-		container.Env = targetCredentialEnvVars(target.LocalSecret)
+		container.Args = append([]string{"populate", "-r", r.Frontend.Name, "-s", assetsPath, "-i", r.Frontend.Spec.Image,
+			"--valpop-image", valpopImage, "--timeout", "172800", "--min-asset-records", strconv.Itoa(minAssetRecords)}, target.valpopArgs()...)
+		container.Env = targetCredentialEnvVars(target.LocalSecret, target.KeyPrefix)
 		j.Spec.Template.Spec.Containers = append(j.Spec.Template.Spec.Containers, *container)
 	}
 
@@ -1307,17 +1305,7 @@ func (r *FrontendReconciliation) manageExistingJob(jobName string, credentialChe
 	targetsChanged := credentialChecksum != "" && j.Annotations[pushCacheTargetsAnnotation] != pushCacheTargetsValue(r.pushCacheTargets)
 	if targetsChanged || !isJobUsingSecretKeyRef(j) || !r.isJobFromCurrentFrontendImage(j) || !r.isJobFromCurrentValpopImage(j) || r.isJobBehindCutoffTimestamp(j, jobName, r.FrontendEnvironment.Spec.DeployCutoffTimestampPushCache) || credentialRotationRequired {
 		policy := metav1.DeletePropagationBackground
-		if targetsChanged {
-			// Wait for old uploader pods before publishing to changed destinations.
-			policy = metav1.DeletePropagationForeground
-		}
-		err := r.Client.Delete(r.Ctx, j, &client.DeleteOptions{PropagationPolicy: &policy})
-		if targetsChanged {
-			if err = client.IgnoreNotFound(err); err == nil {
-				return false, fmt.Errorf("job %s has changed push cache targets and is being replaced", jobName)
-			}
-		}
-		return false, err
+		return false, r.Client.Delete(r.Ctx, j, &client.DeleteOptions{PropagationPolicy: &policy})
 	}
 
 	// If it exists and is from the current images we return true and no error

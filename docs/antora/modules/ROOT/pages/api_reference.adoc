@@ -229,6 +229,9 @@ Upload frontend assets and generated JSON configuration to object storage with v
 
 See xref:config-assets-guide.adoc[Publishing generated configuration] for the published files and lifecycle.
 
+| *`pushCacheTargets`* __array of xref:{anchor_prefix}-github-com-redhatinsights-frontend-operator-api-v1alpha1-pushcachetarget[$$PushCacheTarget$$]__ |
+Optional additional S3 destinations. Each entry has a `secretRef` with `name` and `namespace`. The source Secret must contain `aws_access_key_id`, `aws_secret_access_key`, `aws_region`, `bucket`, and `endpoint`. The existing primary destination remains enabled. Target changes cause existing upload Jobs to be replaced.
+
 | *`reverseProxyImage`* __string__ |
 Container image for the reverse proxy. Setting this enables the reverse proxy feature for serving frontend assets from object storage.
 
@@ -318,6 +321,43 @@ locales:
 
 |===
 
+
+'''
+
+[id="{anchor_prefix}-github-com-redhatinsights-frontend-operator-api-v1alpha1-pushcachetarget"]
+==== PushCacheTarget
+
+An additional destination for frontend and generated configuration assets.
+
+.Appears In:
+****
+- xref:{anchor_prefix}-github-com-redhatinsights-frontend-operator-api-v1alpha1-frontendenvironmentspec[$$FrontendEnvironmentSpec$$]
+****
+
+[cols="25a,75a", options="header"]
+|===
+| Field | Description
+| *`secretRef`* __xref:{anchor_prefix}-github-com-redhatinsights-frontend-operator-api-v1alpha1-pushcachesecretref[$$PushCacheSecretRef$$]__ | Required source Secret containing destination and credential values.
+|===
+
+'''
+
+[id="{anchor_prefix}-github-com-redhatinsights-frontend-operator-api-v1alpha1-pushcachesecretref"]
+==== PushCacheSecretRef
+
+Reference to a source Secret, including its namespace.
+
+.Appears In:
+****
+- xref:{anchor_prefix}-github-com-redhatinsights-frontend-operator-api-v1alpha1-pushcachetarget[$$PushCacheTarget$$]
+****
+
+[cols="25a,75a", options="header"]
+|===
+| Field | Description
+| *`name`* __string__ | Required Secret name.
+| *`namespace`* __string__ | Required Secret namespace.
+|===
 
 '''
 
