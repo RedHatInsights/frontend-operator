@@ -596,6 +596,29 @@ objects:
 
                     frontend container Caddyfiles with a common core Caddyfile'
                   type: boolean
+                pushCacheTargets:
+                  description: PushCacheTargets adds S3 destinations alongside the
+                    legacy primary destination.
+                  items:
+                    description: PushCacheTarget specifies an additional S3 destination
+                      for asset publication.
+                    properties:
+                      secretRef:
+                        properties:
+                          name:
+                            minLength: 1
+                            type: string
+                          namespace:
+                            minLength: 1
+                            type: string
+                        required:
+                        - name
+                        - namespace
+                        type: object
+                    required:
+                    - secretRef
+                    type: object
+                  type: array
                 requests:
                   additionalProperties:
                     anyOf:

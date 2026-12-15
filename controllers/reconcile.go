@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	crd "github.com/RedHatInsights/frontend-operator/api/v1alpha1"
@@ -55,7 +56,9 @@ type FrontendReconciliation struct {
 	// locales.json entries, set before the base ConfigMaps are populated
 	localesJSON []localeEntry
 	// Generated base and locale configuration; publication selects its own files.
-	configAssets map[string]string
+	configAssets       map[string]string
+	pushCacheTargets   []pushCacheTarget
+	pushCacheTargetErr error
 }
 
 // setupConfigMapWithLabels creates a ConfigMap with the specified name and namespace,
@@ -114,6 +117,7 @@ func (r *FrontendReconciliation) run() error {
 
 	var annotationHashes []map[string]string
 	annotationHashes = append(annotationHashes, map[string]string{"configHash": configHash})
+	r.pushCacheTargets, r.pushCacheTargetErr = r.resolvePushCacheTargets()
 
 	if r.FrontendEnvironment.Spec.DisableContainerDeployments {
 		r.Log.Info("Container deployments disabled by FrontendEnvironment",
@@ -144,6 +148,9 @@ func (r *FrontendReconciliation) run() error {
 			credentialChecksum, err := r.ensurePushCacheCredentials()
 			if err != nil {
 				return err
+			}
+			for _, target := range r.pushCacheTargets {
+				credentialChecksum += ":" + target.Checksum
 			}
 			if err := r.createOrUpdateJob(PushCacheJob, r.generatePushCacheJobName, r.populatePushCacheContainer, credentialChecksum); err != nil {
 				return err
@@ -730,6 +737,15 @@ func (r *FrontendReconciliation) populatePushCacheContainer(j *batchv1.Job) erro
 	}
 	// add the container to the spec containers
 	j.Spec.Template.Spec.Containers = []v1.Container{pushCacheContainer}
+	for i, target := range r.pushCacheTargets {
+		container := pushCacheContainer.DeepCopy()
+		container.Name = fmt.Sprintf("valpop-pushcache-%d", i+1)
+		container.Command = []string{"valpop"}
+		container.Args = append([]string{"populate", "-r", r.Frontend.Name, "-s", assetsPath, "-i", r.Frontend.Spec.Image,
+			"--valpop-image", valpopImage, "--timeout", "172800", "--min-asset-records", strconv.Itoa(minAssetRecords)}, target.valpopArgs()...)
+		container.Env = targetCredentialEnvVars(target.LocalSecret, target.KeyPrefix)
+		j.Spec.Template.Spec.Containers = append(j.Spec.Template.Spec.Containers, *container)
+	}
 
 	// Add the restart policy
 	j.Spec.Template.Spec.RestartPolicy = v1.RestartPolicyNever
@@ -1278,26 +1294,31 @@ func (r *FrontendReconciliation) manageExistingJob(jobName string, credentialChe
 	if !j.GetDeletionTimestamp().IsZero() {
 		return false, fmt.Errorf("job %s is terminating, will retry", jobName)
 	}
+	// Preserve current uploads while targets are unresolved; stale jobs are
+	// replaced primary-only and backfilled when targets resolve.
+	if r.pushCacheTargetErr != nil && isJobUsingSecretKeyRef(j) && r.isJobFromCurrentFrontendImage(j) &&
+		r.isJobFromCurrentValpopImage(j) && !r.isJobBehindCutoffTimestamp(j, jobName, r.FrontendEnvironment.Spec.DeployCutoffTimestampPushCache) {
+		return true, nil
+	}
 
 	// If the Job still uses plaintext credential values (legacy, pre-secretKeyRef
 	// migration), it must be deleted and recreated to remove exposed credentials.
 	// If it exists but is not from the current frontend image, valpop image, or is behind the cutoff timestamp, we delete it
 	credentialRotationRequired := credentialChecksum != "" &&
-		j.Spec.Template.Annotations[PushCacheCredentialsChecksumAnnotation] != credentialChecksum && !isJobFinished(j)
-	if !isJobUsingSecretKeyRef(j) || !r.isJobFromCurrentFrontendImage(j) || !r.isJobFromCurrentValpopImage(j) || r.isJobBehindCutoffTimestamp(j, jobName, r.FrontendEnvironment.Spec.DeployCutoffTimestampPushCache) || credentialRotationRequired {
-		backgroundDeletion := metav1.DeletePropagationBackground
-		return false, r.Client.Delete(r.Ctx, j, &client.DeleteOptions{
-			PropagationPolicy: &backgroundDeletion,
-		})
+		j.Spec.Template.Annotations[PushCacheCredentialsChecksumAnnotation] != credentialChecksum && !isJobComplete(j)
+	targetsChanged := credentialChecksum != "" && j.Annotations[pushCacheTargetsAnnotation] != pushCacheTargetsValue(r.pushCacheTargets)
+	if targetsChanged || !isJobUsingSecretKeyRef(j) || !r.isJobFromCurrentFrontendImage(j) || !r.isJobFromCurrentValpopImage(j) || r.isJobBehindCutoffTimestamp(j, jobName, r.FrontendEnvironment.Spec.DeployCutoffTimestampPushCache) || credentialRotationRequired {
+		policy := metav1.DeletePropagationBackground
+		return false, r.Client.Delete(r.Ctx, j, &client.DeleteOptions{PropagationPolicy: &policy})
 	}
 
 	// If it exists and is from the current images we return true and no error
 	return true, nil
 }
 
-func isJobFinished(job *batchv1.Job) bool {
+func isJobComplete(job *batchv1.Job) bool {
 	for _, condition := range job.Status.Conditions {
-		if condition.Status == v1.ConditionTrue && (condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed) {
+		if condition.Status == v1.ConditionTrue && condition.Type == batchv1.JobComplete {
 			return true
 		}
 	}
@@ -1339,6 +1360,12 @@ func (r *FrontendReconciliation) createOrUpdateJob(ident resCache.ResourceIdentS
 	labeler(j)
 
 	j.SetOwnerReferences([]metav1.OwnerReference{r.Frontend.MakeOwnerReference()})
+	if credentialChecksum != "" && len(r.pushCacheTargets) != 0 {
+		if j.Annotations == nil {
+			j.Annotations = map[string]string{}
+		}
+		j.Annotations[pushCacheTargetsAnnotation] = pushCacheTargetsValue(r.pushCacheTargets)
+	}
 
 	j.Spec.Template.Spec.RestartPolicy = v1.RestartPolicyNever
 

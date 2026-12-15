@@ -102,6 +102,18 @@ type ExportApp struct {
 	Resources   []ExportResource `json:"resources" yaml:"resources"`
 }
 
+// PushCacheTarget specifies an additional S3 destination for asset publication.
+type PushCacheTarget struct {
+	SecretRef PushCacheSecretRef `json:"secretRef"`
+}
+
+type PushCacheSecretRef struct {
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	// +kubebuilder:validation:MinLength=1
+	Namespace string `json:"namespace"`
+}
+
 // FrontendEnvironmentSpec defines the desired state of FrontendEnvironment
 type FrontendEnvironmentSpec struct {
 	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
@@ -163,6 +175,8 @@ type FrontendEnvironmentSpec struct {
 	OverwriteCaddyConfig bool `json:"overwriteCaddyConfig,omitempty"`
 	// Enable push cache for frontend assets and generated configuration.
 	EnablePushCache bool `json:"enablePushCache,omitempty"`
+	// PushCacheTargets adds S3 destinations alongside the legacy primary destination.
+	PushCacheTargets []PushCacheTarget `json:"pushCacheTargets,omitempty"`
 	// Valpop image for push cache and config assets Jobs.
 	ValpopImage string `json:"valpopImage,omitempty"`
 	// Minimum number of asset records to keep in push cache (default: 3)
