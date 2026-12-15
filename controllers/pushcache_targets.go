@@ -26,7 +26,7 @@ type pushCacheTarget struct {
 	Bucket          string `json:"bucket"`
 	Hostname        string `json:"hostname"`
 	Port            string `json:"port"`
-	LocalSecret     string `json:"-"`
+	LocalSecret     string `json:"localSecret"`
 	KeyPrefix       string `json:"-"`
 	Checksum        string `json:"-"`
 }

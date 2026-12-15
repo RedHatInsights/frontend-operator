@@ -851,6 +851,18 @@ func TestPushCacheMirrorEnvironmentReassignment(t *testing.T) {
 			if err := r.Client.Get(r.Ctx, oldKey, &v1.Secret{}); err != nil {
 				t.Fatal(err)
 			}
+			jobKey := types.NamespacedName{Name: "inventory-frontend-pushcache", Namespace: "apps"}
+			job := &batchv1.Job{}
+			if err := r.Client.Get(r.Ctx, jobKey, job); err != nil {
+				t.Fatal(err)
+			}
+			if len(job.Spec.Template.Spec.Containers) != 2 || len(job.Spec.Template.Spec.Containers[1].Env) != 2 {
+				t.Fatal("initial job must have target container and credential references")
+			}
+			if got := job.Spec.Template.Spec.Containers[1].Env[0].ValueFrom.SecretKeyRef.Name; got != oldKey.Name {
+				t.Fatalf("initial target mirror = %q, want %q", got, oldKey.Name)
+			}
+			setConfigAssetsJobStatus(t, r, job, batchv1.JobComplete)
 			env := r.FrontendEnvironment.DeepCopy()
 			env.Name = "other"
 			env.UID = "other-uid"
@@ -884,6 +896,18 @@ func TestPushCacheMirrorEnvironmentReassignment(t *testing.T) {
 			}
 			if err := r.Client.Get(r.Ctx, types.NamespacedName{Name: pushCacheMirrorName("other"), Namespace: "apps"}, &v1.Secret{}); err != nil {
 				t.Fatalf("new mirror missing: %v", err)
+			}
+			job = &batchv1.Job{}
+			if err := r.Client.Get(r.Ctx, jobKey, job); err != nil {
+				t.Fatalf("replacement job missing: %v", err)
+			}
+			if len(job.Spec.Template.Spec.Containers) != 2 || len(job.Spec.Template.Spec.Containers[1].Env) != 2 {
+				t.Fatal("replacement job must have target container and credential references")
+			}
+			for _, env := range job.Spec.Template.Spec.Containers[1].Env {
+				if env.ValueFrom == nil || env.ValueFrom.SecretKeyRef == nil || env.ValueFrom.SecretKeyRef.Name != pushCacheMirrorName("other") {
+					t.Fatalf("replacement target credential %s uses wrong mirror: %+v", env.Name, env.ValueFrom)
+				}
 			}
 			err := r.Client.Get(r.Ctx, oldKey, &v1.Secret{})
 			if peer && err != nil || !peer && !k8serr.IsNotFound(err) {
